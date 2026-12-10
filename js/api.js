@@ -1,6 +1,23 @@
 // データアクセス層 (Supabase CRUD ラッパー)
 import { supabase, getMyProfile } from '/js/supabase.js';
 
+// Supabase (PostgREST) は1回の取得を最大1000行で打ち切る (API設定の Max rows)。
+// 打ち切ってもエラーにならず、黙って後ろの行が欠ける。資産の記録は古い順に並べて取るので、
+// 1000行を超えると「新しい月から」消える (2026-12 に過去9年分+月次入力で1000行を超えて発生)。
+// 履歴が増え続ける一覧は、1000行ずつ range で区切って全部取る。
+// buildQuery は呼ぶたびに新しいクエリを返す関数 (同じクエリに range を重ねられないため)。
+// ページの切れ目で行が重複・欠落しないよう、並び順は一意になるように (最後に id で) 決めておくこと。
+const PAGE_SIZE = 1000;
+export async function fetchAll(buildQuery) {
+  const rows = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await buildQuery().range(from, from + PAGE_SIZE - 1);
+    if (error) throw error;
+    rows.push(...(data ?? []));
+    if (!data || data.length < PAGE_SIZE) return rows;
+  }
+}
+
 // ============================================================
 // 名義 (household_members)
 // ============================================================
@@ -164,18 +181,17 @@ export async function deactivateAccount(id) {
 // ============================================================
 
 export async function listSnapshots({ accountId = null, fromDate = null, toDate = null } = {}) {
-  let q = supabase
-    .from('asset_snapshots')
-    .select('id, account_id, snapshot_date, member_id, balance, foreign_amount, exchange_rate, unrealized_pnl, source, note')
-    .order('snapshot_date', { ascending: true });
-
-  if (accountId) q = q.eq('account_id', accountId);
-  if (fromDate)  q = q.gte('snapshot_date', fromDate);
-  if (toDate)    q = q.lte('snapshot_date', toDate);
-
-  const { data, error } = await q;
-  if (error) throw error;
-  return data ?? [];
+  return fetchAll(() => {
+    let q = supabase
+      .from('asset_snapshots')
+      .select('id, account_id, snapshot_date, member_id, balance, foreign_amount, exchange_rate, unrealized_pnl, source, note')
+      .order('snapshot_date', { ascending: true })
+      .order('id', { ascending: true });
+    if (accountId) q = q.eq('account_id', accountId);
+    if (fromDate)  q = q.gte('snapshot_date', fromDate);
+    if (toDate)    q = q.lte('snapshot_date', toDate);
+    return q;
+  });
 }
 
 // member_id を考慮した upsert (delete-then-insert方式)
@@ -304,15 +320,16 @@ export function monthEndDate(year, month1to12) {
 // 収入 (incomes)
 // ============================================================
 export async function listIncomes({ fromDate, toDate } = {}) {
-  let q = supabase
-    .from('incomes')
-    .select('id, earner_profile_id, earner_member_id, occurred_on, amount, category, note')
-    .order('occurred_on', { ascending: true });
-  if (fromDate) q = q.gte('occurred_on', fromDate);
-  if (toDate)   q = q.lte('occurred_on', toDate);
-  const { data, error } = await q;
-  if (error) throw error;
-  return data ?? [];
+  return fetchAll(() => {
+    let q = supabase
+      .from('incomes')
+      .select('id, earner_profile_id, earner_member_id, occurred_on, amount, category, note')
+      .order('occurred_on', { ascending: true })
+      .order('id', { ascending: true });
+    if (fromDate) q = q.gte('occurred_on', fromDate);
+    if (toDate)   q = q.lte('occurred_on', toDate);
+    return q;
+  });
 }
 
 // 指定月の収入を全置換 (delete then insert)
@@ -349,28 +366,30 @@ export async function replaceMonthlyIncomes({ year, month, rows }) {
 // ============================================================
 // 全 transactions を取得 (source問わず、エクスポート用)
 export async function listTransactions({ fromDate, toDate } = {}) {
-  let q = supabase
-    .from('transactions')
-    .select('id, occurred_on, amount, category, description, payer_member_id, source, external_id')
-    .order('occurred_on', { ascending: true });
-  if (fromDate) q = q.gte('occurred_on', fromDate);
-  if (toDate)   q = q.lte('occurred_on', toDate);
-  const { data, error } = await q;
-  if (error) throw error;
-  return data ?? [];
+  return fetchAll(() => {
+    let q = supabase
+      .from('transactions')
+      .select('id, occurred_on, amount, category, description, payer_member_id, source, external_id')
+      .order('occurred_on', { ascending: true })
+      .order('id', { ascending: true });
+    if (fromDate) q = q.gte('occurred_on', fromDate);
+    if (toDate)   q = q.lte('occurred_on', toDate);
+    return q;
+  });
 }
 
 export async function listMonthlyTransactions({ fromDate, toDate } = {}) {
-  let q = supabase
-    .from('transactions')
-    .select('id, occurred_on, amount, category, description, payer_member_id, source')
-    .eq('source', 'monthly_manual')
-    .order('occurred_on', { ascending: true });
-  if (fromDate) q = q.gte('occurred_on', fromDate);
-  if (toDate)   q = q.lte('occurred_on', toDate);
-  const { data, error } = await q;
-  if (error) throw error;
-  return data ?? [];
+  return fetchAll(() => {
+    let q = supabase
+      .from('transactions')
+      .select('id, occurred_on, amount, category, description, payer_member_id, source')
+      .eq('source', 'monthly_manual')
+      .order('occurred_on', { ascending: true })
+      .order('id', { ascending: true });
+    if (fromDate) q = q.gte('occurred_on', fromDate);
+    if (toDate)   q = q.lte('occurred_on', toDate);
+    return q;
+  });
 }
 
 // 指定月の monthly_manual な支出を全置換
@@ -704,13 +723,16 @@ export async function getAssetTrend({ fromDate = null } = {}) {
   }
 
   // 月次入力の支出 (= 支払予定) を月末日ごとに集計
-  let q = supabase
-    .from('transactions')
-    .select('occurred_on, amount')
-    .eq('source', 'monthly_manual');
-  if (fromDate) q = q.gte('occurred_on', fromDate);
-  const { data: txs, error } = await q;
-  if (error) throw error;
+  const txs = await fetchAll(() => {
+    let q = supabase
+      .from('transactions')
+      .select('occurred_on, amount')
+      .eq('source', 'monthly_manual')
+      .order('occurred_on', { ascending: true })
+      .order('id', { ascending: true });
+    if (fromDate) q = q.gte('occurred_on', fromDate);
+    return q;
+  });
 
   const expenseByDate = new Map();
   for (const tx of (txs ?? [])) {
