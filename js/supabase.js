@@ -1,5 +1,6 @@
 // Supabase クライアント初期化
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+// 版を固定する (「@2」だけだと公開元の更新で、ある日突然動きが変わることがある)。上げるときは動作確認してから
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.120.0';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {

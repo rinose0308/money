@@ -77,6 +77,7 @@
           <div class="form-group" style="margin:0;">
             <label class="form-label" for="lp-start">開始年</label>
             <input type="number" id="lp-start" class="form-input" min="2000" max="2100">
+            <p class="form-help" id="lp-start-help"></p>
           </div>
           <div class="form-group" style="margin:0;">
             <label class="form-label" for="lp-end">終了年</label>
@@ -464,8 +465,18 @@
     }
     const ACTUAL = actualSplit();
 
-    // ---- 初期値 ----
+    // ---- 計算を始める月 ----
+    // 開始資産は「最新の月次実績の月末」の値なので、収支・積立・運用益・ローン返済はその翌月から数える
+    // (それより前を数えると実績と二重になる)。実績がなければ今月から。
+    // 開始年はこの月の年より前にはできない (年が明けて保存済みの開始年が古くなっても、ここで繰り上がる)
     const nowYear = new Date().getFullYear();
+    const nowMonthIdx = nowYear * 12 + new Date().getMonth();
+    const planStartIdx = ACTUAL.date ? monthIndex(ACTUAL.date.slice(0, 7)) + 1 : nowMonthIdx;
+    const minStartYear = yearOf(planStartIdx);
+    // 開始年の最初の月 (開始年が先の年ならその年の1月から)
+    const startIdxOf = (startY) => Math.max(planStartIdx, startY * 12);
+
+    // ---- 初期値 ----
     let annualIncomeSeed = 0;
     if (!settings) {
       try {
@@ -515,7 +526,8 @@
     }
 
     // 前提フォーム
-    document.getElementById('lp-start').value = S.start_year;
+    document.getElementById('lp-start').value = Math.max(S.start_year ?? minStartYear, minStartYear);
+    document.getElementById('lp-start').min = minStartYear;
     document.getElementById('lp-end').value = S.end_year;
     fillAssetsFromActual();
     document.getElementById('lp-rate').value = S.return_rate ?? 0;
@@ -600,9 +612,6 @@
     const loansWrap = document.getElementById('loans-wrap');
     const loansEmpty = document.getElementById('loans-empty');
 
-    // 計算を始める月: 開始年が今年なら今月の返済から、それ以外はその年の1月から
-    const nowMonthIdx = nowYear * 12 + new Date().getMonth();
-    const startIdxOf = (startY) => (startY === nowYear ? nowMonthIdx : startY * 12);
 
     function refreshLoansVisibility() {
       const has = loansTbody.children.length > 0;
@@ -861,7 +870,8 @@
 
     let chart = null;
     function recompute() {
-      const startY = toInt(document.getElementById('lp-start').value) ?? nowYear;
+      // 実績の月より前の年にはしない (入力途中の「20」なども含め、最小の年として扱う)
+      const startY = Math.max(toInt(document.getElementById('lp-start').value) ?? minStartYear, minStartYear);
       const endY = toInt(document.getElementById('lp-end').value) ?? (nowYear + 40);
       const rate = (parseFloat(document.getElementById('lp-rate').value) || 0) / 100;
       const baseInc = toInt(document.getElementById('lp-base-income').value) ?? 0;
@@ -886,12 +896,26 @@
       const retireExp = toInt(document.getElementById('lp-retire-expense').value);
       const contribFromCash = document.getElementById('lp-contrib-cash').checked;
 
+      // 西暦の欄に年齢など (1900未満) が入っていたら赤枠で知らせる (例: 年金の受給開始年に「65」)
+      document.querySelectorAll('#lp-end, #lp-retire-year, #lp-pension-year, #lp-contrib-end, #lp-prepay-year, .ev-year, .pp-from, .pp-to')
+        .forEach(inp => {
+          const v = toInt(inp.value);
+          const bad = v != null && v < 1900;
+          inp.classList.toggle('is-invalid', bad);
+          inp.title = bad ? '西暦で入力してください (例: 2052)' : '';
+        });
+
       if (endY < startY || endY - startY > 100) { tbody.innerHTML = ''; return; }
 
       const events = collectEvents();
       const startIdx = startIdxOf(startY);
+      const firstMonths = 12 - (startIdx % 12);   // 開始年に計算する月数
+      const asOfText = ACTUAL.date ? `${monthLabel(planStartIdx - 1)}末の実績` : '入力した開始資産';
       document.getElementById('loan-start-note').textContent =
-        `${monthLabel(startIdx)}の返済から計算します(現在残高はその直前の残高を入れてください)`;
+        `返済は${monthLabel(startIdx)}分から計算します。現在残高は入力した月から今月まで自動で進めます`;
+      document.getElementById('lp-start-help').textContent = firstMonths < 12
+        ? `${asOfText}から、${monthLabel(startIdx)}〜${startY}年12月の${firstMonths}ヶ月分を${startY}年として計算します`
+        : `${asOfText}から、${startY}年1月以降を計算します`;
 
       // ---- ローン表の計算列: 予定表どおり(繰上げなし)の単体計算 ----
       const allLoans = collectLoans();
@@ -949,15 +973,21 @@
 
         for (let y = startY; y <= endY; y++) {
           const ev = events.get(y) ?? {};
-          const elapsed = y - startY;
+          // 入力した収入・生活費は「今年」の金額。インフレと昇給は今年から何年後かで数える
+          // (開始年で数えると、12月の実績を入れたかどうかで翌年以降の額が1年ずれる)
+          const elapsed = Math.max(0, y - nowYear);
           const infFactor = Math.pow(1 + inflation, elapsed);
+          // この年に計算する月 (開始年は途中の月から)。年額の収入・生活費・積立・運用益はこの月数ぶんだけ数える
+          const firstIdx = y === startY ? startIdx : y * 12;
+          const months = 12 - (firstIdx % 12);
+          const part = months / 12;
 
           const retired = retireYear != null && y >= retireYear;
 
           // 生活費はインフレで毎年増える。退職後の生活費があれば退職年から切り替える (どちらも今の価値で入力)
           // その年を手入力している場合はその額をそのまま使う
           const livingBase = (retired && retireExp != null) ? retireExp : baseExp;
-          const exp = (ev.expense != null) ? ev.expense : Math.round(livingBase * infFactor);
+          const exp = (ev.expense != null) ? ev.expense : Math.round(livingBase * infFactor * part);
 
           // 収入: 現役中は昇給率で毎年増える。退職年以降は給与0。年金開始年以降は年金額。手入力があれば最優先。
           const gettingPension = pensionYear != null && y >= pensionYear;
@@ -965,15 +995,14 @@
           if (ev.income != null) {
             inc = ev.income;
           } else {
-            inc = retired ? 0 : Math.round(baseInc * Math.pow(1 + incomeGrowth, elapsed));
-            if (gettingPension) inc += pensionAnnual;
+            inc = retired ? 0 : Math.round(baseInc * Math.pow(1 + incomeGrowth, elapsed) * part);
+            if (gettingPension) inc += Math.round(pensionAnnual * part);
           }
 
           // 退職金 (退職年に一時金として受け取る)
           const lumpSum = (retireYear != null && y === retireYear) ? retireLump : 0;
 
           // ---- 一括返済 / 繰上げ返済 (その年の最初の返済月の前に実行) ----
-          const firstIdx = y === startY ? startIdx : y * 12;
           let prepayAmount = 0, prepayFromCash = 0, prepayFromInvest = 0;   // 一括返済
           let partialPrepay = 0;                                              // 繰上げ返済
           if (payoffYear != null && y === payoffYear) {
@@ -1022,7 +1051,7 @@
             && (contribEndYear == null || y <= contribEndYear);
           const monthlyAdd = contributing ? monthlyContrib : 0;
           // 積立を現預金から払う設定なら、その分も年間収支から出ていく
-          const contribFromCashThisYear = contribFromCash ? monthlyAdd * 12 : 0;
+          const contribFromCashThisYear = contribFromCash ? monthlyAdd * months : 0;
 
           // 年間収支 (退職金は一時収入として加算)
           const cf = inc + lumpSum - exp - loanPay - contribFromCashThisYear;
@@ -1030,7 +1059,7 @@
           // 運用資産は月次複利で計算 (毎月 利回り/12 で増やし、積立額を足す)
           const investStart = invest;
           let contributedThisYear = 0;
-          for (let mo = 0; mo < 12; mo++) {
+          for (let mo = 0; mo < months; mo++) {
             invest += invest * (rate / 12);
             invest += monthlyAdd;
             contributedThisYear += monthlyAdd;
@@ -1052,7 +1081,7 @@
             const need = -cash;
             let allowed = need;
             if (withdrawalRate != null) {
-              const cap = Math.round(investStart * withdrawalRate);
+              const cap = Math.round(investStart * withdrawalRate * part);   // 取り崩し率は年率なので月数で按分
               if (cap < need) { allowed = Math.max(0, cap); withdrawalCapped = true; }
             }
             const sell = Math.min(allowed, invest);
@@ -1118,6 +1147,8 @@
         milestones.push({ year: yearOf(doneIdx), label: 'ローン完済', color: '#2563eb' });
       }
       const marks = new Map();
+      // 開始年が途中の月からなら、年別表の見出しに月数を出す
+      if (firstMonths < 12) milestones.push({ year: startY, label: `${firstMonths}ヶ月分`, color: '#64748b', tableOnly: true });
       for (const m of milestones) marks.set(m.year, marks.has(m.year) ? `${marks.get(m.year)}/${m.label}` : m.label);
 
       refreshLoansVisibility();
@@ -1130,7 +1161,7 @@
       renderPrepayEffect(none, plan, retireYear, planLabel);
       renderRateScenario(loans, prepays, years, scenarioB, rateDelta, startIdx);
       renderMatrix(years, hasLoans, hasPnlData, marks);
-      drawChart(none, plan, scenarioB, hasLoans, rateDelta, milestones, planLabel);
+      drawChart(none, plan, scenarioB, hasLoans, rateDelta, milestones.filter(m => !m.tableOnly), planLabel);
       updatePlanHelps({ startY, retireYear, inflation, incomeGrowth, baseInc, retireExp });
 
       // ---- 折りたたんだカードの見出しに出す要点 ----
@@ -1172,7 +1203,7 @@
     function updatePlanHelps({ startY, retireYear, inflation, incomeGrowth, baseInc, retireExp }) {
       const gHelp = document.getElementById('lp-income-growth-help');
       const eHelp = document.getElementById('lp-retire-expense-help');
-      const yrs = retireYear != null ? retireYear - startY : null;
+      const yrs = retireYear != null ? retireYear - nowYear : null;
       gHelp.textContent = (incomeGrowth > 0 && yrs != null && yrs > 0 && baseInc > 0)
         ? `退職の前年(${retireYear - 1}年)には年収 ${formatYenShort(Math.round(baseInc * Math.pow(1 + incomeGrowth, yrs - 1)))} になる計算です`
         : '退職するまで、年間収入が毎年この率で増える想定';
@@ -1700,7 +1731,9 @@
     function updateAgeHelp(inputId, helpId, label) {
       const y = toInt(document.getElementById(inputId).value);
       const help = document.getElementById(helpId);
-      if (y != null && membersWithBirth.length) {
+      if (y != null && y < 1900) {
+        help.textContent = '西暦で入力してください(例: 2052)。年齢ではありません';
+      } else if (y != null && membersWithBirth.length) {
         help.textContent = membersWithBirth.map(m => `${m.name} ${y - m.birth_year}歳`).join(' / ');
       } else {
         help.textContent = label;
@@ -1743,7 +1776,8 @@
     // ======== 保存 ========
     document.getElementById('save-btn').addEventListener('click', withErrorToast(async () => {
       const btn = document.getElementById('save-btn');
-      const startY = toInt(document.getElementById('lp-start').value);
+      const startYRaw = toInt(document.getElementById('lp-start').value);
+      const startY = startYRaw == null ? null : Math.max(startYRaw, minStartYear);
       const endY = toInt(document.getElementById('lp-end').value);
       if (!startY || !endY || endY < startY) { toast('開始年・終了年を正しく入力してください', 'error'); return; }
       if (endY - startY > 100) { toast('期間が長すぎます (最大100年)', 'error'); return; }
@@ -1803,6 +1837,7 @@
           balance_month: l.balance_month,
         })));
         toast('保存しました', 'success');
+        markSaved();
       } finally {
         btn.disabled = false; btn.innerHTML = '💾 保存';
       }
@@ -1830,8 +1865,30 @@
     document.getElementById('collapse-all').addEventListener('click', () =>
       document.querySelectorAll('.collapsible').forEach(c => setCollapsed(c, true)));
 
+    // ======== 未保存の変更 ========
+    // 画面の入力値をまとめた文字列で比べる (行の追加・削除も値の並びが変わるので拾える)。
+    // 開始資産は保存せず毎回実績から入れ直すので比べない
+    const formSnapshot = () => [...document.querySelectorAll('#content input, #content select')]
+      .filter(el => el.id !== 'lp-start-cash' && el.id !== 'lp-start-inv')
+      .map(el => el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value)
+      .join('');
+    let savedSnapshot = null;
+    const isDirty = () => savedSnapshot != null && formSnapshot() !== savedSnapshot;
+    const refreshDirty = () => document.getElementById('save-btn').classList.toggle('btn-dirty', isDirty());
+    function markSaved() { savedSnapshot = formSnapshot(); refreshDirty(); }
+    // 入力・選択・行の追加削除 (クリック) のあとに確かめる
+    ['input', 'change', 'click'].forEach(ev =>
+      document.getElementById('content').addEventListener(ev, () => setTimeout(refreshDirty, 0)));
+    // 保存せずに別のページへ移る・閉じるときに確認する
+    window.addEventListener('beforeunload', (e) => {
+      if (!isDirty()) return;
+      e.preventDefault();
+      e.returnValue = '';
+    });
+
     // 初期描画
     recompute();
+    markSaved();
     document.getElementById('loading').style.display = 'none';
     document.getElementById('content').style.display = 'block';
   </script>

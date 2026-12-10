@@ -801,3 +801,5 @@ input[type="number"] {
 @media (max-width: 639px) { .networth-card .card-value { font-size: 1.6rem !important; } }
 /* ライフプラン: 現在残高の下の「◯月時点。今は約 ¥…」 */
 .ln-bal-note { font-size: 0.72rem; color: var(--text-muted); white-space: nowrap; }
+/* 入力の誤り (例: 西暦の欄に年齢) */
+.form-input.is-invalid { border-color: var(--danger); background: #fef2f2; }

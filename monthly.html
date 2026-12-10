@@ -205,6 +205,7 @@
     let prevIncomeMap = new Map();
     let prevExpenseMap = new Map();   // (payer_key|category) => amount
     let assetCols = [];
+    let savedAccountIds = new Set();   // 表示中の月に資産の記録がある口座
 
     function prevMonthOf(year, month) {
       if (month === 1) return { year: year - 1, month: 12 };
@@ -239,6 +240,7 @@
 
       const snapMap = new Map();
       for (const s of snaps) snapMap.set(`${s.account_id}|${s.member_id ?? 'shared'}`, s);
+      savedAccountIds = new Set(snaps.map(s => s.account_id));
       prevSnapMap = new Map();
       for (const s of prevSnaps) prevSnapMap.set(`${s.account_id}|${s.member_id ?? 'shared'}`, s);
       prevIncomeMap = new Map();
@@ -627,6 +629,28 @@
     document.getElementById('save-all-btn').addEventListener('click', withErrorToast(async () => {
       const [y, m] = monthInput.value.split('-').map(Number);
 
+      // ---- 保存する前のチェック (途中まで書いて止まらないよう、書く前に全部確かめる) ----
+      const problems = [];
+      document.querySelectorAll('.asset-row').forEach(tr => {
+        const name = accountsCache.find(a => a.id === tr.dataset.accountId)?.name ?? '口座';
+        if (tr.dataset.foreign === '1') {
+          const rate = parseFloat(tr.querySelector('.fx-rate')?.value);
+          const hasAmount = [...tr.querySelectorAll('.fx-amount')].some(i => i.value.trim() !== '');
+          if (hasAmount && isNaN(rate)) problems.push(`「${name}」のレートが未入力です`);
+        }
+        // 含み益だけ入っていて評価額が空の名義
+        tr.querySelectorAll('.pnl-input').forEach(p => {
+          if (p.value.trim() === '') return;
+          const mid = p.dataset.memberId || '';
+          const amount = [...tr.querySelectorAll('.asset-input, .fx-amount')].find(i => (i.dataset.memberId || '') === mid);
+          if (amount && amount.value.trim() === '') problems.push(`「${name}」に含み益だけが入っています(評価額も入れてください)`);
+        });
+      });
+      if (problems.length) {
+        toast(`保存していません: ${[...new Set(problems)].join(' / ')}`, 'error');
+        return;
+      }
+
       const btn = document.getElementById('save-all-btn');
       btn.disabled = true;
       btn.innerHTML = '<span class="spinner"></span> 保存中...';
@@ -661,7 +685,7 @@
               if (!v) return;
               const fa = parseFloat(v);
               if (isNaN(fa)) return;
-              if (isNaN(rate)) return; // レート未入力なら保存しない
+              if (isNaN(rate)) return; // (保存前のチェックで止めているので、ここには来ない)
               anyEntered = true;
               const memberId = inp.dataset.memberId || null;
               const balance = Math.round(fa * rate);
@@ -687,13 +711,20 @@
           if (anyEntered) {
             perAccount.set(accountId, rows);
             assetCellsSaved += rows.length;
+          } else if (savedAccountIds.has(accountId)) {
+            // 保存済みだった口座の欄を全部消した → この月の記録を削除する
+            perAccount.set(accountId, []);
           }
         });
 
         // 口座ごとの置換は互いに独立なので並列に投げる (直列だと口座数×2往復ぶん待つ)
         await Promise.all(Array.from(perAccount, ([accountId, rows]) =>
           replaceAccountMonthSnapshots({ account_id: accountId, year: y, month: m, rows })));
-        assetAccountsSaved = perAccount.size;
+        const removedAccounts = [...perAccount.values()].filter(r => r.length === 0).length;
+        assetAccountsSaved = perAccount.size - removedAccounts;
+        for (const [accountId, rows] of perAccount) {
+          if (rows.length) savedAccountIds.add(accountId); else savedAccountIds.delete(accountId);
+        }
 
         // 2. 収入
         const incomeRows = [];
@@ -708,9 +739,9 @@
         });
         await replaceMonthlyIncomes({ year: y, month: m, rows: incomeRows });
 
-        // 3. 支出 (カテゴリ × 名義 ごとに1行)
-        const expenseRows = [];
-        const seen = new Set();
+        // 3. 支出 (カテゴリ × 名義 ごとに1行。DB の一意キーが「月・名義・カテゴリ」なので、
+        //    同じ名義・カテゴリの行が複数あれば合計して1行にする)
+        const expenseByKey = new Map();
         document.querySelectorAll('.expense-row').forEach(tr => {
           const memberId = tr.querySelector('.exp-payer').value || null;
           const category = tr.querySelector('.exp-cat').value || '合計';
@@ -719,13 +750,14 @@
           const amount = parseInt(amountStr, 10);
           if (isNaN(amount) || amount <= 0) return;
           const key = `${memberId ?? 'shared'}|${category}`;
-          if (seen.has(key)) return; // 重複は最初のみ
-          seen.add(key);
-          expenseRows.push({ category, amount, payer_member_id: memberId, description: null });
+          const row = expenseByKey.get(key);
+          if (row) row.amount += amount;
+          else expenseByKey.set(key, { category, amount, payer_member_id: memberId, description: null });
         });
+        const expenseRows = [...expenseByKey.values()];
         await replaceMonthlyTransactions({ year: y, month: m, rows: expenseRows });
 
-        toast(`資産${assetAccountsSaved}口座(${assetCellsSaved}件) / 収入${incomeRows.length}件 / 支出${expenseRows.length}件 を保存しました`, 'success');
+        toast(`資産${assetAccountsSaved}口座(${assetCellsSaved}件)${removedAccounts ? ` (${removedAccounts}口座の記録を削除)` : ''} / 収入${incomeRows.length}件 / 支出${expenseRows.length}件 を保存しました`, 'success');
         clearDirty();
       } finally {
         btn.disabled = false;

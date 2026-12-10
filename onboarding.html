@@ -89,7 +89,7 @@
     // 認証チェック
     (async () => {
       const user = await getUser();
-      if (!user) window.location.replace('/index.html');
+      if (!user) { window.location.replace('/index.html'); return; }
 
       // 既にprofile作成済みなら dashboard へ
       const { data: existing } = await supabase
