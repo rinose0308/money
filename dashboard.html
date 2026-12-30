@@ -249,8 +249,31 @@
     document.getElementById('loading').style.display = 'none';
     document.getElementById('content').style.display = 'block';
 
-    // 'YYYY-MM' -> trendエントリ の索引 (前年同月の照合に使う)
-    const trendByYM = new Map(trend.map(t => [t.date.slice(0, 7), t]));
+    // 12月末(年末締め)の記録は、同じ年の通常の12月のすぐ後に並ぶ (date はどちらも 12/31)。
+    // 資産・純資産では「その年の締め」として扱い、月ごとの支出の集計には入れない (12月の支出を二重に数えないため)
+    const monthEntries = trend.filter(t => !t.yearEnd);
+    const yearEndByYear = new Map(trend.filter(t => t.yearEnd).map(t => [+t.date.slice(0, 4), t]));
+    // グラフや比較に出す名前 ('2026-11' / '2026-12末')
+    const labelOf = (t) => t.yearEnd ? `${t.date.slice(0, 4)}-12末` : t.date.slice(0, 7);
+    // 1つ前の記録と比べるときの呼び名
+    const diffLabel = (latest, prev) => {
+      if (latest.yearEnd && prev.date === latest.date) return '12月比';
+      if (prev.yearEnd) return '12月末比';
+      return '前月比';
+    };
+    // 直近 n ヶ月分 (12月末の点は1ヶ月に数えない)。n=0 は全期間
+    function lastMonths(list, n) {
+      if (!(n > 0)) return list;
+      let count = 0;
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (!list[i].yearEnd) count++;
+        if (count > n) return list.slice(i + 1);
+      }
+      return list;
+    }
+
+    // 'YYYY-MM' -> trendエントリ の索引 (前年同月の照合に使う。通常の月だけ)
+    const trendByYM = new Map(monthEntries.map(t => [t.date.slice(0, 7), t]));
     const MONTH_LABELS = ['1月','2月','3月','4月','5月','6月','7月','8月','9月','10月','11月','12月'];
 
     // 前年同月の値を返す (無ければ null)
@@ -310,7 +333,7 @@
       const sub = document.getElementById('nw-sub');
       if (prev) {
         const d = nw - (prev.net - loanBalanceAt(prev.date));
-        sub.textContent = `前月比 ${d >= 0 ? '+' : ''}${formatYenShort(d)}`;
+        sub.textContent = `${diffLabel(latest, prev)} ${d >= 0 ? '+' : ''}${formatYenShort(d)}`;
         sub.className = `card-sub ${d >= 0 ? 'up' : 'down'}`;
       } else {
         sub.textContent = '';
@@ -334,8 +357,8 @@
       const tbody = document.getElementById('expense-trend-tbody');
       const wrap = document.getElementById('expense-trend-wrap');
       const empty = document.getElementById('expense-trend-empty');
-      // 支出が1件でもある月だけを対象に、直近24ヶ月まで (古い→新しい)
-      const withExpense = trend.filter(t => t.expense > 0);
+      // 支出が1件でもある月だけを対象に、直近24ヶ月まで (古い→新しい)。12月末の支払予定は月の支出ではないので除く
+      const withExpense = monthEntries.filter(t => t.expense > 0);
       if (withExpense.length === 0) {
         wrap.style.display = 'none';
         empty.style.display = 'block';
@@ -376,9 +399,9 @@
     // ============ 支出グラフ (今年 vs 前年同月・棒グラフ) ============
     function renderExpenseChart() {
       const card = document.getElementById('expense-chart-card');
-      if (!trend.some(t => t.expense > 0)) { card.style.display = 'none'; return; }
+      if (!monthEntries.some(t => t.expense > 0)) { card.style.display = 'none'; return; }
 
-      const years = [...new Set(trend.map(t => +t.date.slice(0, 4)))].sort((a, b) => a - b);
+      const years = [...new Set(monthEntries.map(t => +t.date.slice(0, 4)))].sort((a, b) => a - b);
       const curYear = years[years.length - 1];
       const curData = [], prevData = [];
       for (let m = 1; m <= 12; m++) {
@@ -424,7 +447,7 @@
     // ============ 平均支出額 (今年 / 前年) ============
     function renderExpenseAverages() {
       const card = document.getElementById('expense-avg-card');
-      const withExpense = trend.filter(t => t.expense > 0);
+      const withExpense = monthEntries.filter(t => t.expense > 0);
       if (withExpense.length === 0) { card.style.display = 'none'; return; }
 
       const years = [...new Set(withExpense.map(t => +t.date.slice(0, 4)))].sort((a, b) => a - b);
@@ -504,7 +527,7 @@
         const d = latest.pnl - prev.pnl;
         diffEl.textContent = `${d >= 0 ? '+' : ''}${formatYenShort(d)}`;
         diffEl.style.color = d >= 0 ? 'var(--success)' : 'var(--danger)';
-        diffSub.textContent = `${prev.date.slice(0, 7)} → ${latest.date.slice(0, 7)}`;
+        diffSub.textContent = `${labelOf(prev)} → ${labelOf(latest)}`;
       } else {
         diffEl.textContent = '—';
         diffSub.textContent = '前月データなし';
@@ -518,7 +541,7 @@
       new Chart(ctx, {
         type: 'line',
         data: {
-          labels: series.map(t => t.date.slice(0, 7)),
+          labels: series.map(labelOf),
           datasets: [
             {
               label: '元本', data: series.map(t => t.principal),
@@ -591,7 +614,8 @@
       const prev = trend.length >= 2 ? trend[trend.length - 2] : null;
       const latestYM = latest.date.slice(0, 7);
       const targetYM = `${parseInt(latestYM.slice(0,4),10) - 1}-${latestYM.slice(5)}`;
-      const yearAgo = trend.find(t => t.date.slice(0, 7) === targetYM);
+      // 12月末は前の年の12月末と比べる (無ければ前の年の12月)
+      const yearAgo = (latest.yearEnd ? yearEndByYear.get(+latestYM.slice(0, 4) - 1) : null) ?? trendByYM.get(targetYM);
 
       // カード1: 総資産 (=net, 支払予定差引後)
       document.getElementById('metric-total').textContent = formatYen(latest.net);
@@ -599,7 +623,7 @@
         const diff = latest.net - prev.net;
         const pct = prev.net !== 0 ? (diff / prev.net) * 100 : 0;
         const sub = document.getElementById('metric-total-sub');
-        sub.textContent = `前月比 ${diff >= 0 ? '+' : ''}${formatYenShort(diff)} (${formatPercent(pct)})`;
+        sub.textContent = `${diffLabel(latest, prev)} ${diff >= 0 ? '+' : ''}${formatYenShort(diff)} (${formatPercent(pct)})`;
         sub.classList.add(diff >= 0 ? 'up' : 'down');
       } else {
         document.getElementById('metric-total-sub').textContent = '前月データなし';
@@ -623,7 +647,7 @@
       let chart = null;
 
       function renderChart(months) {
-        const filtered = months > 0 ? trend.slice(-months) : trend;
+        const filtered = lastMonths(trend, months);
 
         // 24ヶ月以内は棒グラフ(月ごとがくっきり見やすい)、それより長期は面グラフ
         // (棒だと本数が多すぎて潰れるため)
@@ -696,7 +720,7 @@
         chart = new Chart(chartCtx, {
           type: chartType,
           data: {
-            labels: filtered.map(d => d.date.slice(0, 7)),
+            labels: filtered.map(labelOf),
             datasets,
           },
           options: {
@@ -831,6 +855,14 @@
         netPrev.push(p ? p.net : null);
         if (p) hasPrevYear = true;
       }
+      // どちらかの年に12月末(年末締め)があれば、12月の後ろに「12月末」を足して年末同士で並べる
+      const yeCur = yearEndByYear.get(yoyCurYear), yePrev = yearEndByYear.get(yoyCurYear - 1);
+      const yoyLabels = (yeCur || yePrev) ? [...MONTH_LABELS, '12月末'] : MONTH_LABELS;
+      if (yeCur || yePrev) {
+        netCur.push(yeCur ? yeCur.net : null);
+        netPrev.push(yePrev ? yePrev.net : null);
+        if (yePrev) hasPrevYear = true;
+      }
 
       const yoyChartWrap = document.getElementById('net-yoy-wrap');
       const yoyEmpty = document.getElementById('net-yoy-empty');
@@ -846,7 +878,7 @@
         new Chart(yoyCtx, {
           type: 'line',
           data: {
-            labels: MONTH_LABELS,
+            labels: yoyLabels,
             datasets: [
               { label: `${yoyCurYear}年`, data: netCur, borderColor: '#2563eb', backgroundColor: '#2563eb', tension: 0.2, spanGaps: true, pointRadius: 2 },
               { label: `${yoyCurYear - 1}年`, data: netPrev, borderColor: '#94a3b8', backgroundColor: '#94a3b8', borderDash: [5, 4], tension: 0.2, spanGaps: true, pointRadius: 2 },
@@ -875,7 +907,7 @@
           const yoyPct = yearAgo.net !== 0 ? (yoyDiff / yearAgo.net) * 100 : 0;
           yoySummary.innerHTML = `
             <div style="display:flex; justify-content: space-between; align-items: baseline;">
-              <span style="color: var(--text-muted);">${latest.date.slice(0,7)} vs ${yearAgo.date.slice(0,7)}</span>
+              <span style="color: var(--text-muted);">${labelOf(latest)} vs ${labelOf(yearAgo)}</span>
               <span class="${yoyDiff >= 0 ? 'card-sub up' : 'card-sub down'}" style="font-weight:600; font-variant-numeric: tabular-nums;">
                 ${yoyDiff >= 0 ? '+' : ''}${formatYen(yoyDiff)} (${formatPercent(yoyPct)})
               </span>

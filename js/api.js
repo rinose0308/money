@@ -180,11 +180,25 @@ export async function deactivateAccount(id) {
 // 月次資産スナップショット (asset_snapshots)
 // ============================================================
 
-export async function listSnapshots({ accountId = null, fromDate = null, toDate = null } = {}) {
-  return fetchAll(() => {
+// 12月末(年末締め)の記録 (0016 で追加した is_year_end 列)。
+// 通常の月は月末日、12月末も 12/31 なので、日付だけでは「12月」と「12月末」を区別できない。
+// 列が無い(0016 未実行)ときは undefined になり、すべて通常の月として扱われる
+export const isYearEndSnap = (s) => s?.is_year_end === true;
+
+// 0016 未実行で is_year_end 列が無いときのエラーか
+function isMissingYearEndColumn(err) {
+  return err?.code === '42703' || /is_year_end/.test(err?.message ?? '');
+}
+const YEAR_END_SQL_MESSAGE =
+  '12月末を保存するにはデータベースの更新が必要です。Supabase の SQL Editor で 0016_year_end_snapshot.sql を実行してください。';
+
+// kind: 'all' (既定) / 'month' (通常の月だけ) / 'year_end' (12月末だけ)
+// 列を名指しすると 0016 未実行の環境で読み込みごと失敗するので * で取る
+export async function listSnapshots({ accountId = null, fromDate = null, toDate = null, kind = 'all' } = {}) {
+  const rows = await fetchAll(() => {
     let q = supabase
       .from('asset_snapshots')
-      .select('id, account_id, snapshot_date, member_id, balance, foreign_amount, exchange_rate, unrealized_pnl, source, note')
+      .select('*')
       .order('snapshot_date', { ascending: true })
       .order('id', { ascending: true });
     if (accountId) q = q.eq('account_id', accountId);
@@ -192,37 +206,38 @@ export async function listSnapshots({ accountId = null, fromDate = null, toDate 
     if (toDate)    q = q.lte('snapshot_date', toDate);
     return q;
   });
+  if (kind === 'month') return rows.filter(s => !isYearEndSnap(s));
+  if (kind === 'year_end') return rows.filter(isYearEndSnap);
+  return rows;
 }
 
-// member_id を考慮した upsert (delete-then-insert方式)
-export async function upsertSnapshot({ account_id, snapshot_date, member_id = null, balance, unrealized_pnl = null, source = 'manual', note = null }) {
-  // 既存の同条件レコード(NULLは厳密にNULL一致)を削除
-  let delQ = supabase.from('asset_snapshots').delete()
-    .eq('account_id', account_id)
-    .eq('snapshot_date', snapshot_date);
-  delQ = (member_id == null) ? delQ.is('member_id', null) : delQ.eq('member_id', member_id);
-  const { error: delErr } = await delQ;
-  if (delErr) throw delErr;
-
-  const { data, error } = await supabase
-    .from('asset_snapshots')
-    .insert({ account_id, snapshot_date, member_id, balance, unrealized_pnl, source, note })
-    .select().single();
-  if (error) throw error;
-  return data;
+// 通常の月の記録を消す (12月末の記録は残す)。0016 未実行なら12月末の記録はあり得ないので、条件なしで消す
+async function deleteMonthSnapshots(buildDelete) {
+  const { error } = await buildDelete().eq('is_year_end', false);
+  if (!error) return;
+  if (!isMissingYearEndColumn(error)) throw error;
+  const { error: retryErr } = await buildDelete();
+  if (retryErr) throw retryErr;
 }
 
 // 月次入力: 1つの口座について「その月の全スナップショットを置換」する
 // rows: [{ member_id (null可), balance, foreign_amount?, exchange_rate?, unrealized_pnl?, note? }]
-export async function replaceAccountMonthSnapshots({ account_id, year, month, rows, source = 'manual' }) {
+// yearEnd: true で 12月末(年末締め)の記録を置換する (month は 12 のみ)
+export async function replaceAccountMonthSnapshots({ account_id, year, month, rows, source = 'manual', yearEnd = false }) {
   const date = monthEndDate(year, month);
+  if (yearEnd && month !== 12) throw new Error('12月末の記録は12月にだけ保存できます');
 
-  const { error: delErr } = await supabase
+  const buildDelete = () => supabase
     .from('asset_snapshots')
     .delete()
     .eq('account_id', account_id)
     .eq('snapshot_date', date);
-  if (delErr) throw delErr;
+  if (yearEnd) {
+    const { error: delErr } = await buildDelete().eq('is_year_end', true);
+    if (delErr) throw isMissingYearEndColumn(delErr) ? new Error(YEAR_END_SQL_MESSAGE) : delErr;
+  } else {
+    await deleteMonthSnapshots(buildDelete);
+  }
 
   if (rows.length === 0) return [];
 
@@ -238,9 +253,11 @@ export async function replaceAccountMonthSnapshots({ account_id, year, month, ro
       unrealized_pnl: r.unrealized_pnl ?? null,
       note: r.note ?? null,
       source,
+      // 通常の月は列を送らない (既定値 false。0016 未実行でも保存できるように)
+      ...(yearEnd ? { is_year_end: true } : {}),
     })))
     .select();
-  if (error) throw error;
+  if (error) throw (yearEnd && isMissingYearEndColumn(error)) ? new Error(YEAR_END_SQL_MESSAGE) : error;
   return data ?? [];
 }
 
@@ -378,12 +395,17 @@ export async function listTransactions({ fromDate, toDate } = {}) {
   });
 }
 
-export async function listMonthlyTransactions({ fromDate, toDate } = {}) {
+// 月次入力の支出 (= 支払予定) の source。12月末(年末締め)の分は別の source で持つ
+const MONTHLY_SOURCE = 'monthly_manual';
+const YEAR_END_SOURCE = 'year_end_manual';
+
+// yearEnd: true で 12月末(年末締め)の支払予定を取る
+export async function listMonthlyTransactions({ fromDate, toDate, yearEnd = false } = {}) {
   return fetchAll(() => {
     let q = supabase
       .from('transactions')
       .select('id, occurred_on, amount, category, description, payer_member_id, source')
-      .eq('source', 'monthly_manual')
+      .eq('source', yearEnd ? YEAR_END_SOURCE : MONTHLY_SOURCE)
       .order('occurred_on', { ascending: true })
       .order('id', { ascending: true });
     if (fromDate) q = q.gte('occurred_on', fromDate);
@@ -394,17 +416,20 @@ export async function listMonthlyTransactions({ fromDate, toDate } = {}) {
 
 // 指定月の monthly_manual な支出を全置換
 // rows: [{ category, amount, description, payer_member_id }]
-export async function replaceMonthlyTransactions({ year, month, rows }) {
+// yearEnd: true で 12月末(年末締め)の支払予定を置換する (通常の12月の分には触らない)
+export async function replaceMonthlyTransactions({ year, month, rows, yearEnd = false }) {
   const profile = await getMyProfile();
   if (!profile) throw new Error('プロファイルが見つかりません');
+  if (yearEnd && month !== 12) throw new Error('12月末の記録は12月にだけ保存できます');
   const date = monthEndDate(year, month);
+  const source = yearEnd ? YEAR_END_SOURCE : MONTHLY_SOURCE;
 
   const { error: delErr } = await supabase
     .from('transactions')
     .delete()
     .eq('household_id', profile.household_id)
     .eq('occurred_on', date)
-    .eq('source', 'monthly_manual');
+    .eq('source', source);
   if (delErr) throw delErr;
 
   if (rows.length === 0) return [];
@@ -416,10 +441,10 @@ export async function replaceMonthlyTransactions({ year, month, rows }) {
       amount: r.amount,
       category: r.category,
       description: r.description ?? null,
-      source: 'monthly_manual',
+      source,
       payer_member_id: r.payer_member_id ?? null,
-      // external_id は名義込みの一意キー (1月複数支出を許容)
-      external_id: `monthly:${date}:${r.payer_member_id ?? 'shared'}:${r.category}`,
+      // external_id は名義込みの一意キー (1月複数支出を許容)。12月末は別のキーにして通常の12月とぶつからないように
+      external_id: `${yearEnd ? 'yearend' : 'monthly'}:${date}:${r.payer_member_id ?? 'shared'}:${r.category}`,
     })))
     .select();
   if (error) throw error;
@@ -593,15 +618,14 @@ export async function bulkUpsertSnapshots(rows) {
     accountToDates.get(r.account_id).add(r.snapshot_date);
   }
 
-  // 既存の共有スナップショットを削除
+  // 既存の共有スナップショットを削除 (12月末の記録は残す)
   for (const [accountId, dates] of accountToDates) {
-    const { error: delErr } = await supabase
+    await deleteMonthSnapshots(() => supabase
       .from('asset_snapshots')
       .delete()
       .eq('account_id', accountId)
       .in('snapshot_date', Array.from(dates))
-      .is('member_id', null);
-    if (delErr) throw delErr;
+      .is('member_id', null));
   }
 
   // 挿入 (member_id=NULL 明示)
@@ -695,6 +719,8 @@ export async function importLegacyExpenses(records) {
 //   pnl         = 含み益の合計 (入力があるものだけ)
 //   investTotal = 含み益を入力した口座の評価額合計
 //   principal   = investTotal - pnl (投資元本)
+//   yearEnd     = 12月末(年末締め)の記録なら true。同じ年の通常の12月 (date は同じ 12/31) のすぐ後に並ぶ。
+//                 支出の集計 (月ごとの支出・平均など) には使わない (12月の支出を二重に数えないため)
 export async function getAssetTrend({ fromDate = null } = {}) {
   const accounts = await listAccounts({ includeInactive: true });
   const accountById = new Map(accounts.map(a => [a.id, a]));
@@ -703,11 +729,13 @@ export async function getAssetTrend({ fromDate = null } = {}) {
   const byDate = new Map();
 
   for (const s of snapshots) {
-    if (!byDate.has(s.snapshot_date)) byDate.set(s.snapshot_date, {
-      date: s.snapshot_date, total: 0, expense: 0, net: 0,
+    const yearEnd = isYearEndSnap(s);
+    const key = `${s.snapshot_date}${yearEnd ? '|year_end' : ''}`;
+    if (!byDate.has(key)) byDate.set(key, {
+      date: s.snapshot_date, yearEnd, total: 0, expense: 0, net: 0,
       pnl: 0, investTotal: 0, principal: 0, byAccount: {}, byType: {},
     });
-    const entry = byDate.get(s.snapshot_date);
+    const entry = byDate.get(key);
     const balance = Number(s.balance);
     entry.total += balance;
     entry.byAccount[s.account_id] = (entry.byAccount[s.account_id] ?? 0) + balance;
@@ -722,27 +750,30 @@ export async function getAssetTrend({ fromDate = null } = {}) {
     }
   }
 
-  // 月次入力の支出 (= 支払予定) を月末日ごとに集計
+  // 月次入力の支出 (= 支払予定) を月末日ごとに集計。12月末の分は12月末の記録に付ける
   const txs = await fetchAll(() => {
     let q = supabase
       .from('transactions')
-      .select('occurred_on, amount')
-      .eq('source', 'monthly_manual')
+      .select('occurred_on, amount, source')
+      .in('source', [MONTHLY_SOURCE, YEAR_END_SOURCE])
       .order('occurred_on', { ascending: true })
       .order('id', { ascending: true });
     if (fromDate) q = q.gte('occurred_on', fromDate);
     return q;
   });
 
-  const expenseByDate = new Map();
+  const expenseByKey = new Map();
   for (const tx of (txs ?? [])) {
-    expenseByDate.set(tx.occurred_on, (expenseByDate.get(tx.occurred_on) ?? 0) + Number(tx.amount));
+    const key = `${tx.occurred_on}${tx.source === YEAR_END_SOURCE ? '|year_end' : ''}`;
+    expenseByKey.set(key, (expenseByKey.get(key) ?? 0) + Number(tx.amount));
   }
-  for (const entry of byDate.values()) {
-    entry.expense = expenseByDate.get(entry.date) ?? 0;
+  for (const [key, entry] of byDate) {
+    entry.expense = expenseByKey.get(key) ?? 0;
     entry.net = entry.total - entry.expense;
     entry.principal = entry.investTotal - entry.pnl;
   }
 
-  return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  // 日付順。同じ日付なら通常の12月 → 12月末 の順
+  return Array.from(byDate.values())
+    .sort((a, b) => a.date.localeCompare(b.date) || (a.yearEnd === b.yearEnd ? 0 : (a.yearEnd ? 1 : -1)));
 }

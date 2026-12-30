@@ -121,7 +121,7 @@
     import { renderNav } from '/js/nav.js';
     import {
       listAccounts, createAccount, bulkUpsertSnapshots, importLegacyExpenses,
-      listSnapshots, listIncomes, listTransactions, listMembers,
+      listSnapshots, listIncomes, listTransactions, listMembers, isYearEndSnap,
     } from '/js/api.js';
     import { parseLegacyCsv } from '/js/legacy-csv.js';
     import { toast, withErrorToast, downloadCsv, todayStamp } from '/js/utils.js';
@@ -155,9 +155,9 @@
         const { accountById, memberById } = await loadMastersForExport();
         const snaps = await listSnapshots({});
         if (snaps.length === 0) { toast('資産データがありません', 'warn'); return; }
-        const headers = ['snapshot_date','account_name','account_type','owner_member','member','currency','balance_jpy','foreign_amount','exchange_rate','source','note'];
+        const headers = ['snapshot_date','account_name','account_type','owner_member','member','currency','balance_jpy','foreign_amount','exchange_rate','source','note','year_end'];
         const rows = snaps
-          .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date) || (accountById.get(a.account_id)?.display_order ?? 0) - (accountById.get(b.account_id)?.display_order ?? 0))
+          .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date) || (isYearEndSnap(a) - isYearEndSnap(b)) || (accountById.get(a.account_id)?.display_order ?? 0) - (accountById.get(b.account_id)?.display_order ?? 0))
           .map(s => {
             const acc = accountById.get(s.account_id);
             const member = s.member_id ? memberById.get(s.member_id) : null;
@@ -174,6 +174,7 @@
               s.exchange_rate ?? '',
               s.source ?? '',
               s.note ?? '',
+              isYearEndSnap(s) ? '12月末' : '',
             ];
           });
         downloadCsv(`assets_${todayStamp()}.csv`, headers, rows);

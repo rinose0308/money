@@ -455,13 +455,14 @@
     // 合計は従来の純資産(net)と一致する
     function actualSplit() {
       if (!trend.length) return { cash: 0, investment: 0, date: null };
+      // 12月末(年末締め)があれば、それが最新 (同じ年の通常の12月より後に並んでいる)
       const last = trend[trend.length - 1];
       const bank = last.byType?.bank ?? 0;
       const investment = Math.round((last.total ?? 0) - bank);
       const cash = Math.round(bank - (last.expense ?? 0));
       // 運用資産のうち含み益 (入力がある分だけ)。元本 = 運用資産 - 含み益
       const pnl = Math.round(last.pnl ?? 0);
-      return { cash, investment, pnl, principal: investment - pnl, date: last.date };
+      return { cash, investment, pnl, principal: investment - pnl, date: last.date, yearEnd: !!last.yearEnd };
     }
     const ACTUAL = actualSplit();
 
@@ -486,7 +487,8 @@
         annualIncomeSeed = incs.reduce((s, i) => s + Number(i.amount), 0);
       } catch { annualIncomeSeed = 0; }
     }
-    const annualExpenseSeed = trend.slice(-12).reduce((s, t) => s + (t.expense || 0), 0);
+    // 12月末の支払予定は月の支出ではないので除く (12月を二重に数えないように)
+    const annualExpenseSeed = trend.filter(t => !t.yearEnd).slice(-12).reduce((s, t) => s + (t.expense || 0), 0);
     // 収入の実績がない場合は支出と同額(収支トントン)を仮置き。
     // income=0 だと初期表示がいきなり赤字破綻して分かりにくいため。
     let incomeIsPlaceholder = false;
@@ -518,7 +520,8 @@
     function fillAssetsFromActual() {
       document.getElementById('lp-start-cash').value = ACTUAL.cash;
       document.getElementById('lp-start-inv').value = ACTUAL.investment;
-      const asOf = ACTUAL.date ? `${ACTUAL.date.slice(0, 7)}時点の実績` : '実績なし';
+      const asOf = !ACTUAL.date ? '実績なし'
+        : (ACTUAL.yearEnd ? `${ACTUAL.date.slice(0, 4)}年12月末 (年末締め) の実績` : `${ACTUAL.date.slice(0, 7)}時点の実績`);
       document.getElementById('lp-start-cash-help').textContent = `${asOf}: ${formatYen(ACTUAL.cash)}`;
       document.getElementById('lp-start-inv-help').textContent = (ACTUAL.pnl ?? 0) !== 0
         ? `${asOf}: ${formatYen(ACTUAL.investment)} (元本 ${formatYenShort(ACTUAL.principal)} ${ACTUAL.pnl >= 0 ? '+ 含み益' : '− 含み損'} ${formatYenShort(Math.abs(ACTUAL.pnl))})`
