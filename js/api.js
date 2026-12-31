@@ -713,6 +713,8 @@ export async function importLegacyExpenses(records) {
 // 「実際に使った額」の記録で、月次入力の「支払予定」とは基準が違う。
 // 資産から引くと二重に減るので source を分け、純資産の計算には使わない
 export const SPEND_SOURCE = 'old_book';
+// 資産の note がこの言葉で始まる記録は、収支から逆算した推定値 (画面に「推定」と出す)
+export const ESTIMATE_NOTE = '推定';
 
 // expenses: [{ date, payer_member_id, category, amount }]
 // 月次入力の支出がすでにある月は飛ばす。何度取り込んでも重複しない
@@ -788,6 +790,7 @@ export async function getAssetTrend({ fromDate = null, includeSpendOnly = false 
     const entry = byDate.get(key);
     const balance = Number(s.balance);
     entry.total += balance;
+    if (String(s.note ?? '').startsWith(ESTIMATE_NOTE)) entry.estimated = true;
     entry.byAccount[s.account_id] = (entry.byAccount[s.account_id] ?? 0) + balance;
 
     const type = accountById.get(s.account_id)?.account_type ?? 'other';

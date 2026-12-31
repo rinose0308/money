@@ -143,7 +143,7 @@
     import {
       listAccounts, createAccount, bulkUpsertSnapshots, importLegacyExpenses,
       listSnapshots, listIncomes, listTransactions, listMembers, isYearEndSnap,
-      importOldBookExpenses, monthEndDate,
+      importOldBookExpenses, monthEndDate, deactivateAccount, ESTIMATE_NOTE,
     } from '/js/api.js';
     import { parseLegacyCsv } from '/js/legacy-csv.js';
     import { toast, withErrorToast, downloadCsv, todayStamp } from '/js/utils.js';
@@ -283,7 +283,10 @@
       const sum = (l) => l.reduce((s, r) => s + r.amount, 0);
       const months = [...new Set(expenses.map(r => r.date.slice(0, 7)))].sort();
       document.getElementById('ob-summary').textContent =
-        `支出 ${months.length}か月分 (${months[0] ?? '—'}〜${months[months.length - 1] ?? '—'}) ${expenses.length}件・合計 ${yen(sum(expenses))} / 資産 ${assets.length}件・合計 ${yen(sum(assets))}`;
+        [
+          expenses.length && `支出 ${months.length}か月分 (${months[0]}〜${months[months.length - 1]}) ${expenses.length}件・合計 ${yen(sum(expenses))}`,
+          assets.length && `資産 ${assets.length}件` + (new Set(assets.map(r => r.date)).size === 1 ? `・合計 ${yen(sum(assets))}` : ''),
+        ].filter(Boolean).join(' / ');
 
       // 名義: 並び順の1人目を夫、2人目を妻として仮に選んでおく
       const whos = [...new Set(expenses.map(r => r.who).filter(Boolean))].sort((a, b) => (a === '夫' ? -1 : b === '夫' ? 1 : 0));
@@ -296,6 +299,9 @@
       // 口座: 名前の近いものを仮に選ぶ。無ければ選んでもらう
       const hints = [[/財形/, /財形|不明な列|^6$/], [/ソフトバンク/, /ソフトバンク/], [/ドル保険/, /ドル保険/], [/預貯金/, /預貯金/], [/株/, /日本株|^株$/]];
       const guess = (item) => {
+        const same = accounts.find(a => a.name === item);
+        if (same) return same.id;
+        if (/推定/.test(item)) return 'new';
         const h = hints.find(([a]) => a.test(item));
         return h ? accounts.find(a => h[1].test(a.name))?.id : null;
       };
@@ -304,6 +310,7 @@
         return `<tr><td>${r.date.slice(0, 7)}</td><td>${escapeHtml(r.item)}</td><td>${yen(r.amount)}</td>
           <td><select class="form-select ob-account" data-i="${i}">
             <option value=""${g ? '' : ' selected'}>口座を選んでください</option><option value="skip">入れない</option>
+            <option value="new"${g === 'new' ? ' selected' : ''}>新しく作る「${escapeHtml(r.item)}」</option>
             ${accounts.map(a => `<option value="${a.id}"${a.id === g ? ' selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
           </select></td></tr>`;
       }).join('');
@@ -321,6 +328,18 @@
       btn.disabled = true;
       try {
         const memberOf = Object.fromEntries([...document.querySelectorAll('.ob-member')].map(s => [s.dataset.who, s.value || null]));
+        // 「新しく作る」: 過去の記録専用なので、月次入力に出ないように無効の口座にする
+        const made = new Map();
+        for (let i = 0; i < picks.length; i++) {
+          if (picks[i] !== 'new') continue;
+          const name = oldBook.assets[i].item;
+          if (!made.has(name)) {
+            const acc = await createAccount({ name, account_type: 'other', display_order: 999 });
+            await deactivateAccount(acc.id);
+            made.set(name, acc.id);
+          }
+          picks[i] = made.get(name);
+        }
         // 同じ月・名義・項目、同じ月・口座はまとめる
         const exp = new Map(), snap = new Map();
         for (const r of oldBook.expenses) {
@@ -331,13 +350,13 @@
         oldBook.assets.forEach((r, i) => {
           if (picks[i] === 'skip') return;
           const k = `${picks[i]}|${r.date}`;
-          if (!snap.has(k)) snap.set(k, { account_id: picks[i], snapshot_date: r.date, balance: 0, source: 'csv', note: '昔の家計簿から (参考値)' });
+          if (!snap.has(k)) snap.set(k, { account_id: picks[i], snapshot_date: r.date, balance: 0, source: 'csv', note: /推定/.test(r.item) ? `${ESTIMATE_NOTE} (昔の家計簿の収支から逆算)` : '昔の家計簿から (参考値)' });
           snap.get(k).balance += r.amount;
         });
         const res = await importOldBookExpenses([...exp.values()]);
         await bulkUpsertSnapshots([...snap.values()]);
         const done = document.getElementById('ob-done');
-        done.textContent = `✅ 支出${res.inserted}件${res.skippedMonths ? ` (月次入力がある${res.skippedMonths}か月は飛ばしました)` : ''}、資産${snap.size}口座を取り込みました`;
+        done.textContent = `✅ 支出${res.inserted}件${res.skippedMonths ? ` (月次入力がある${res.skippedMonths}か月は飛ばしました)` : ''}、資産${snap.size}件を取り込みました`;
         done.style.display = 'block';
         document.getElementById('ob-preview').style.display = 'none';
       } finally { btn.disabled = false; }

@@ -752,7 +752,7 @@
 
         // 見出し: 2025年 (12月末が無くて12月の値を使った年は小さく注記)
         thead.innerHTML = `<tr><th class="row-head">${monthName}</th>${cols.map(c =>
-          `<th>${c.year}年${c.p?.fallback ? '<span class="mark">12月の値</span>' : ''}</th>`).join('')}</tr>`;
+          `<th>${c.year}年${c.p?.fallback ? '<span class="mark">12月の値</span>' : ''}${c.p?.t.estimated ? '<span class="mark">資産は推定</span>' : ''}</th>`).join('')}</tr>`;
 
         // 資産の内訳 (表に出す年のどれかで残高がある種類だけ)
         const typeOrder = ['bank', 'jp_stock', 'foreign_stock', 'mutual_fund', 'insurance', 'pension', 'other']
@@ -769,7 +769,7 @@
           }).join('')),
           row('伸び率', cols.map(c => pctTd(val(c, net), prevVal(c, net))).join('')),
           row('資産合計', cols.map(c => yen(val(c, t => t.total))).join(''), 'section-gap'),
-          ...typeOrder.map(tp => row(TYPE_LABELS[tp] ?? tp, cols.map(c => yen(val(c, t => t.byType[tp] ?? 0))).join(''), 'sub-row')),
+          ...typeOrder.map(tp => row(TYPE_LABELS[tp] ?? tp, cols.map(c => yen(val(c, t => t.byType[tp] ?? (t.estimated ? null : 0)))).join(''), 'sub-row')),
         ];
         if (hasPnl) {
           rows.push(row('うち含み益', cols.map(c => {
@@ -816,6 +816,7 @@
           ? '※ 純資産は資産から支払予定を引いた額です (住宅ローンは過去の残高の記録が無いため引いていません)。'
           : '※ 純資産は資産から支払予定を引いた額です。');
         if (cols.some(c => c.p?.fallback)) notes.push('12月末の記録が無い年は、12月の値で比べています。');
+        if (cols.some(c => c.p?.t.estimated)) notes.push('「推定」の年の資産は、昔の家計簿の収支から逆算したおおよその額です (内訳は不明なので「その他」に入れています)。');
         const oldYears = cols.filter(c => isOldBook(c.p?.t)).map(c => `${c.year}年`);
         if (oldYears.length) notes.push(`${oldYears.join('・')}の支出は昔の家計簿の「使った額」で、支払予定とは基準が違います。基準が違う年との比較は「—」にしています。`);
         note.textContent = notes.join(' ');
@@ -966,7 +967,7 @@
                     footer: (items) => {
                       const col = cols[items[0]?.dataIndex];
                       if (!col?.p || col.p.t.spendOnly) return '';
-                      const lines = [`純資産: ${formatYen(col.p.t.net)}`];
+                      const lines = [`純資産${col.p.t.estimated ? ' (推定)' : ''}: ${formatYen(col.p.t.net)}`];
                       const d = netDiff(col);
                       if (d != null) lines.push(`前年比: ${signedShort(d)}${pctOf(d, col.prev.t.net)}`);
                       return lines;
@@ -1160,7 +1161,7 @@
                     const idx = items[0]?.dataIndex;
                     if (idx == null) return '';
                     const d = filtered[idx];
-                    const lines = [`資産合計: ${formatYen(d.total)}`];
+                    const lines = [`資産合計${d.estimated ? ' (推定)' : ''}: ${formatYen(d.total)}`];
                     if (d.expense > 0) {
                       lines.push(`支払予定: -${formatYen(d.expense)}`);
                       lines.push(`純資産: ${formatYen(d.net)}`);
