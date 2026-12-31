@@ -132,6 +132,34 @@
         </div>
       </div>
 
+      <!-- 同じ月の前年比較: 月を選ぶと、その月の値を年ごとに横に並べる (右端が最新) -->
+      <h2 class="section-title">同じ月の前年比較</h2>
+      <div class="card" id="month-yoy-card" style="padding: 0.75rem;">
+        <div class="month-yoy-tools">
+          <label class="month-yoy-pick">
+            <span>月</span>
+            <select id="month-yoy-month" class="form-select"></select>
+          </label>
+          <div class="seg-toggle" id="month-yoy-range" role="group" aria-label="比べる範囲">
+            <button type="button" class="seg-btn" data-years="1">昨年</button>
+            <button type="button" class="seg-btn" data-years="3">3年前まで</button>
+            <button type="button" class="seg-btn" data-years="5">5年前まで</button>
+            <button type="button" class="seg-btn" data-years="0">全期間</button>
+          </div>
+        </div>
+        <div id="month-yoy-summary" class="month-yoy-summary"></div>
+        <div class="table-wrap" id="month-yoy-wrap">
+          <table class="table matrix-table">
+            <thead id="month-yoy-thead"></thead>
+            <tbody id="month-yoy-tbody"></tbody>
+          </table>
+        </div>
+        <p id="month-yoy-note" class="month-yoy-note"></p>
+        <div id="month-yoy-empty" class="empty-state" style="display:none; padding: 2rem 1rem;">
+          <p style="margin:0;" id="month-yoy-empty-text">この月のデータがまだありません</p>
+        </div>
+      </div>
+
       <!-- 投資の元本と含み益 -->
       <div id="pnl-section" style="display:none;">
         <h2 class="section-title">投資の元本と含み益</h2>
@@ -598,6 +626,180 @@
       });
     }
     renderPnl();
+
+    // ============ 同じ月の前年比較 (月を選ぶと、その月を年ごとに並べる) ============
+    // 列 = 年 (左が古い・右端が最新)、行 = 純資産 / 前年比 / 資産の内訳 / 支出。
+    // 前年比は表に出していない年とも比べる (「昨年」だけでも、昨年の列に一昨年との差が出る)
+    function setupMonthYoy() {
+      const sel = document.getElementById('month-yoy-month');
+      const rangeBox = document.getElementById('month-yoy-range');
+      const summary = document.getElementById('month-yoy-summary');
+      const wrap = document.getElementById('month-yoy-wrap');
+      const thead = document.getElementById('month-yoy-thead');
+      const tbody = document.getElementById('month-yoy-tbody');
+      const note = document.getElementById('month-yoy-note');
+      const empty = document.getElementById('month-yoy-empty');
+      const emptyText = document.getElementById('month-yoy-empty-text');
+      const YE = 'ye';  // 12月末 (年末締め) を選んだとき
+      const RANGE_KEY = 'dash_month_yoy_range';
+
+      // 月の選択肢。12月末は記録が1件でもあるときだけ
+      const opts = MONTH_LABELS.map((l, i) => `<option value="${i + 1}">${l}</option>`);
+      if (yearEndByYear.size) opts.push(`<option value="${YE}">12月末 (年末締め)</option>`);
+      sel.innerHTML = opts.join('');
+      // 最初は最新の記録の月
+      const latestEntry = trend[trend.length - 1];
+      if (latestEntry) sel.value = latestEntry.yearEnd ? YE : String(+latestEntry.date.slice(5, 7));
+
+      // 範囲 (前回選んだものを覚えておく)
+      let years = 1;
+      try { const v = localStorage.getItem(RANGE_KEY); if (v != null && ['0', '1', '3', '5'].includes(v)) years = +v; } catch {}
+      const setActive = () => rangeBox.querySelectorAll('.seg-btn').forEach(b => {
+        const on = +b.dataset.years === years;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+
+      // その年の値。12月末は、その年に12月末の記録が無ければ12月の値で代わりにする (fallback: true)
+      function pointFor(year, key) {
+        if (key === YE) {
+          const ye = yearEndByYear.get(year);
+          if (ye) return { t: ye, fallback: false };
+          const dec = trendByYM.get(`${year}-12`);
+          return dec ? { t: dec, fallback: true } : null;
+        }
+        const t = trendByYM.get(`${year}-${String(key).padStart(2, '0')}`);
+        return t ? { t, fallback: false } : null;
+      }
+
+      const signed = (d) => `${d >= 0 ? '+' : ''}${formatYenShort(d)}`;
+      // 増減のセル。資産は増えたら緑、支出は増えたら赤
+      const diffTd = (d, { expense = false } = {}) => {
+        if (d == null) return '<td>—</td>';
+        const good = expense ? d < 0 : d > 0;
+        const bad = expense ? d > 0 : d < 0;
+        return `<td><span class="card-sub ${good ? 'up' : (bad ? 'down' : '')}">${signed(d)}</span></td>`;
+      };
+      const pctTd = (cur, prev) => {
+        if (cur == null || prev == null || prev === 0) return '<td>—</td>';
+        const p = (cur - prev) / Math.abs(prev) * 100;
+        return `<td><span class="card-sub ${p > 0 ? 'up' : (p < 0 ? 'down' : '')}">${formatPercent(p)}</span></td>`;
+      };
+
+      function render() {
+        const key = sel.value === YE ? YE : +sel.value;
+        const monthName = key === YE ? '12月末' : `${key}月`;
+        setActive();
+
+        // この月の記録がある年
+        const allYears = [...new Set(trend.map(t => +t.date.slice(0, 4)))];
+        const haveYears = allYears.filter(y => pointFor(y, key)).sort((a, b) => a - b);
+        if (!haveYears.length) {
+          wrap.style.display = 'none';
+          summary.innerHTML = '';
+          note.textContent = '';
+          empty.style.display = 'block';
+          emptyText.textContent = `${monthName}のデータがまだありません`;
+          return;
+        }
+        empty.style.display = 'none';
+        wrap.style.display = '';
+
+        const lastYear = haveYears[haveYears.length - 1];
+        const firstYear = years > 0 ? Math.max(haveYears[0], lastYear - years) : haveYears[0];
+        const cols = [];
+        for (let y = firstYear; y <= lastYear; y++) cols.push({ year: y, p: pointFor(y, key), prev: pointFor(y - 1, key) });
+
+        const val = (c, f) => c.p ? f(c.p.t) : null;
+        const prevVal = (c, f) => c.prev ? f(c.prev.t) : null;
+        const net = (t) => t.net;
+        const exp = (t) => t.expense > 0 ? t.expense : null;   // 支出を入れていない月は「—」
+        const yen = (v) => v == null ? '<td>—</td>' : `<td>${formatYenShort(v)}</td>`;
+
+        // 見出し: 2025年 (12月末が無くて12月の値を使った年は小さく注記)
+        thead.innerHTML = `<tr><th class="row-head">${monthName}</th>${cols.map(c =>
+          `<th>${c.year}年${c.p?.fallback ? '<span class="mark">12月の値</span>' : ''}</th>`).join('')}</tr>`;
+
+        // 資産の内訳 (表に出す年のどれかで残高がある種類だけ)
+        const typeOrder = ['bank', 'jp_stock', 'foreign_stock', 'mutual_fund', 'insurance', 'pension', 'other']
+          .filter(tp => cols.some(c => (c.p?.t.byType[tp] ?? 0) !== 0));
+        const hasPnl = cols.some(c => c.p && c.p.t.investTotal > 0);
+        const hasExpense = cols.some(c => c.p && c.p.t.expense > 0);
+
+        const row = (head, cells, cls = '') => `<tr${cls ? ` class="${cls}"` : ''}><th class="row-head">${head}</th>${cells}</tr>`;
+        const rows = [
+          row('純資産 ※', cols.map(c => yen(val(c, net))).join(''), 'emphasis'),
+          row('前年比', cols.map(c => {
+            const a = val(c, net), b = prevVal(c, net);
+            return diffTd(a != null && b != null ? a - b : null);
+          }).join('')),
+          row('伸び率', cols.map(c => pctTd(val(c, net), prevVal(c, net))).join('')),
+          row('資産合計', cols.map(c => yen(val(c, t => t.total))).join(''), 'section-gap'),
+          ...typeOrder.map(tp => row(TYPE_LABELS[tp] ?? tp, cols.map(c => yen(c.p ? (c.p.t.byType[tp] ?? 0) : null)).join(''), 'sub-row')),
+        ];
+        if (hasPnl) {
+          rows.push(row('うち含み益', cols.map(c => {
+            if (!c.p || !(c.p.t.investTotal > 0)) return '<td>—</td>';
+            const v = c.p.t.pnl;
+            return `<td><span class="card-sub ${v > 0 ? 'up' : (v < 0 ? 'down' : '')}">${signed(v)}</span></td>`;
+          }).join(''), 'sub-row'));
+        }
+        if (hasExpense) {
+          rows.push(
+            row('支出 (支払予定)', cols.map(c => yen(val(c, exp))).join(''), 'section-gap'),
+            row('支出の前年比', cols.map(c => {
+              const a = val(c, exp), b = prevVal(c, exp);
+              return diffTd(a != null && b != null ? a - b : null, { expense: true });
+            }).join('')),
+          );
+        }
+        tbody.innerHTML = rows.join('');
+
+        // 上のまとめ: 表の左端 (データがある最初の年) → 右端 の純資産の増減
+        const withData = cols.filter(c => c.p);
+        const last = withData[withData.length - 1];
+        // 12月の値で代わりにした年は「2025年12月」と書く
+        const colLabel = (c) => `${c.year}年${c.p?.fallback ? '12月' : monthName}`;
+        const lastLabel = colLabel(last);
+        if (withData.length >= 2) {
+          const first = withData[0];
+          const d = last.p.t.net - first.p.t.net;
+          const span = last.year - first.year;
+          const pct = first.p.t.net !== 0 ? d / Math.abs(first.p.t.net) * 100 : null;
+          summary.innerHTML = `
+            <span class="muted">${colLabel(first)} → ${lastLabel}${span >= 2 ? ` (${span}年間)` : ''} の純資産</span>
+            <span class="card-sub ${d >= 0 ? 'up' : 'down'}" style="font-weight:700;">${signed(d)}${pct != null ? ` (${formatPercent(pct)})` : ''}</span>
+            ${span >= 2 ? `<span class="muted">1年あたり ${signed(Math.round(d / span))}</span>` : ''}`;
+        } else if (last.prev) {
+          const d = last.p.t.net - last.prev.t.net;
+          summary.innerHTML = `<span class="muted">${lastLabel} の純資産 (前年比)</span>
+            <span class="card-sub ${d >= 0 ? 'up' : 'down'}" style="font-weight:700;">${signed(d)}</span>`;
+        } else {
+          summary.innerHTML = `<span class="muted">${lastLabel} より前の${monthName}の記録はまだありません</span>`;
+        }
+
+        const notes = ['右端が最新。前年比は1年前の同じ月との差です。'];
+        notes.push(lifeLoans.length
+          ? '※ 純資産は資産から支払予定を引いた額です (住宅ローンは過去の残高の記録が無いため引いていません)。'
+          : '※ 純資産は資産から支払予定を引いた額です。');
+        if (cols.some(c => c.p?.fallback)) notes.push('12月末の記録が無い年は、12月の値で比べています。');
+        note.textContent = notes.join(' ');
+
+        // 最新の年 (右端) が見えるように
+        wrap.scrollLeft = wrap.scrollWidth;
+      }
+
+      sel.addEventListener('change', render);
+      rangeBox.addEventListener('click', (e) => {
+        const b = e.target.closest('.seg-btn');
+        if (!b) return;
+        years = +b.dataset.years;
+        try { localStorage.setItem(RANGE_KEY, String(years)); } catch {}
+        render();
+      });
+      render();
+    }
+    setupMonthYoy();
 
     if (trend.length === 0) {
       // データなし状態
