@@ -708,6 +708,54 @@ export async function importLegacyExpenses(records) {
 }
 
 // ============================================================
+// 昔の家計簿 (月々の支出の記録) の取り込み
+// ============================================================
+// 「実際に使った額」の記録で、月次入力の「支払予定」とは基準が違う。
+// 資産から引くと二重に減るので source を分け、純資産の計算には使わない
+export const SPEND_SOURCE = 'old_book';
+
+// expenses: [{ date, payer_member_id, category, amount }]
+// 月次入力の支出がすでにある月は飛ばす。何度取り込んでも重複しない
+export async function importOldBookExpenses(expenses) {
+  if (!expenses.length) return { inserted: 0, skippedMonths: 0 };
+  const profile = await getMyProfile();
+  if (!profile) throw new Error('プロファイルが見つかりません');
+  const dates = [...new Set(expenses.map(e => e.date))].sort();
+  const existing = await fetchAll(() => supabase
+    .from('transactions')
+    .select('id, occurred_on')
+    .eq('household_id', profile.household_id)
+    .eq('source', MONTHLY_SOURCE)
+    .gte('occurred_on', dates[0])
+    .lte('occurred_on', dates[dates.length - 1])
+    .order('id', { ascending: true }));
+  const taken = new Set(existing.map(e => e.occurred_on));
+  const rows = expenses.filter(e => !taken.has(e.date)).map(e => ({
+    household_id: profile.household_id,
+    occurred_on: e.date,
+    amount: e.amount,
+    category: e.category,
+    description: '昔の家計簿から取り込み',
+    source: SPEND_SOURCE,
+    payer_member_id: e.payer_member_id ?? null,
+    external_id: `oldbook:${e.date}:${e.payer_member_id ?? 'shared'}:${e.category}`,
+  }));
+  if (rows.length) {
+    // 前に取り込んだ分を入れ替える (名義の選び直しで二重にならないように)
+    const { error: delErr } = await supabase
+      .from('transactions')
+      .delete()
+      .eq('household_id', profile.household_id)
+      .eq('source', SPEND_SOURCE)
+      .in('occurred_on', dates);
+    if (delErr) throw delErr;
+    const { error } = await supabase.from('transactions').insert(rows);
+    if (error) throw error;
+  }
+  return { inserted: rows.length, skippedMonths: dates.filter(d => taken.has(d)).length };
+}
+
+// ============================================================
 // 資産推移サマリー (ダッシュボード用)
 // ============================================================
 
@@ -721,7 +769,9 @@ export async function importLegacyExpenses(records) {
 //   principal   = investTotal - pnl (投資元本)
 //   yearEnd     = 12月末(年末締め)の記録なら true。同じ年の通常の12月 (date は同じ 12/31) のすぐ後に並ぶ。
 //                 支出の集計 (月ごとの支出・平均など) には使わない (12月の支出を二重に数えないため)
-export async function getAssetTrend({ fromDate = null } = {}) {
+// includeSpendOnly: 資産の記録が無く、昔の家計簿の支出だけがある月も返す (spendOnly: true。資産の値は使わないこと)
+//   spend = 昔の家計簿の支出 (実際に使った額)。net からは引かない
+export async function getAssetTrend({ fromDate = null, includeSpendOnly = false } = {}) {
   const accounts = await listAccounts({ includeInactive: true });
   const accountById = new Map(accounts.map(a => [a.id, a]));
 
@@ -755,7 +805,7 @@ export async function getAssetTrend({ fromDate = null } = {}) {
     let q = supabase
       .from('transactions')
       .select('occurred_on, amount, source')
-      .in('source', [MONTHLY_SOURCE, YEAR_END_SOURCE])
+      .in('source', [MONTHLY_SOURCE, YEAR_END_SOURCE, SPEND_SOURCE])
       .order('occurred_on', { ascending: true })
       .order('id', { ascending: true });
     if (fromDate) q = q.gte('occurred_on', fromDate);
@@ -763,7 +813,12 @@ export async function getAssetTrend({ fromDate = null } = {}) {
   });
 
   const expenseByKey = new Map();
+  const spendByDate = new Map();
   for (const tx of (txs ?? [])) {
+    if (tx.source === SPEND_SOURCE) {
+      spendByDate.set(tx.occurred_on, (spendByDate.get(tx.occurred_on) ?? 0) + Number(tx.amount));
+      continue;
+    }
     const key = `${tx.occurred_on}${tx.source === YEAR_END_SOURCE ? '|year_end' : ''}`;
     expenseByKey.set(key, (expenseByKey.get(key) ?? 0) + Number(tx.amount));
   }
@@ -771,6 +826,16 @@ export async function getAssetTrend({ fromDate = null } = {}) {
     entry.expense = expenseByKey.get(key) ?? 0;
     entry.net = entry.total - entry.expense;
     entry.principal = entry.investTotal - entry.pnl;
+    entry.spend = entry.yearEnd ? 0 : (spendByDate.get(entry.date) ?? 0);
+  }
+  if (includeSpendOnly) {
+    for (const [date, spend] of spendByDate) {
+      if (byDate.has(date)) continue;
+      byDate.set(date, {
+        date, yearEnd: false, spendOnly: true, total: 0, expense: 0, net: 0, spend,
+        pnl: 0, investTotal: 0, principal: 0, byAccount: {}, byType: {},
+      });
+    }
   }
 
   // 日付順。同じ日付なら通常の12月 → 12月末 の順

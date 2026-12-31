@@ -32,6 +32,27 @@
 
       <h2 style="margin: 0 0 0.5rem; font-size: 1.1rem;">📤 過去データの取り込み</h2>
 
+      <div class="card" style="margin-bottom: 1.5rem;">
+        <h2 style="margin: 0 0 0.5rem; font-size: 1.1rem;">昔の家計簿 (取り込み用CSV) の取り込み</h2>
+        <p style="color: var(--text-muted); font-size: 0.9rem; margin: 0 0 1rem;">
+          「種別,月,名義,項目,金額」の形のCSVを取り込みます。内容を確認してから保存します。
+        </p>
+        <label class="btn btn-primary" id="ob-pick"><input type="file" id="ob-input" accept=".csv,text/csv" style="display:none;">ファイルを選択</label>
+        <div id="ob-preview" style="display:none;">
+          <p id="ob-summary"></p>
+          <div id="ob-members" style="display:flex; gap:1rem; flex-wrap:wrap; margin-bottom:1rem;"></div>
+          <div class="table-wrap"><table class="table">
+            <thead><tr><th>月</th><th>資産の項目</th><th>金額</th><th>入れる口座</th></tr></thead>
+            <tbody id="ob-assets"></tbody>
+          </table></div>
+          <p id="ob-warn" style="color: var(--danger); font-size: 0.9rem;"></p>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-primary" id="ob-save">この内容で取り込む</button>
+          </div>
+        </div>
+        <p id="ob-done" style="display:none;"></p>
+      </div>
+
       <div id="tab-legacy">
         <div class="card">
           <h2 style="margin: 0 0 0.5rem; font-size: 1.1rem;">我が家マネー - シート1.csv の取り込み</h2>
@@ -122,6 +143,7 @@
     import {
       listAccounts, createAccount, bulkUpsertSnapshots, importLegacyExpenses,
       listSnapshots, listIncomes, listTransactions, listMembers, isYearEndSnap,
+      importOldBookExpenses, monthEndDate,
     } from '/js/api.js';
     import { parseLegacyCsv } from '/js/legacy-csv.js';
     import { toast, withErrorToast, downloadCsv, todayStamp } from '/js/utils.js';
@@ -233,6 +255,92 @@
       } finally {
         btn.disabled = false; btn.textContent = '支出履歴 (CSV)';
       }
+    }));
+
+    // ============ 昔の家計簿の取り込み ============
+    // 1行 = 種別(支出/資産), 月(YYYY-MM), 名義(夫/妻/空), 項目, 金額。値にカンマは使わない前提
+    let oldBook = null;
+    document.getElementById('ob-input').addEventListener('change', withErrorToast(async (e) => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      const lines = (await file.text()).replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim());
+      if (lines[0] !== '種別,月,名義,項目,金額') throw new Error('1行目が「種別,月,名義,項目,金額」のCSVを選んでください');
+      const rows = lines.slice(1).map((l, i) => {
+        const [kind, ym, who, item, amt] = l.split(',').map(x => x.trim());
+        const amount = Number(amt);
+        if (!['支出', '資産'].includes(kind) || !/^20\d{2}-(0[1-9]|1[0-2])$/.test(ym) || !item || !amt || !Number.isFinite(amount)) {
+          throw new Error(`${i + 2}行目を読めませんでした: ${l}`);
+        }
+        return { kind, date: monthEndDate(+ym.slice(0, 4), +ym.slice(5)), who, item, amount: Math.round(amount) };
+      });
+      const [accounts, members, snaps] = await Promise.all([
+        listAccounts({ includeInactive: true }), listMembers({ includeInactive: true }), listSnapshots({}),
+      ]);
+      const expenses = rows.filter(r => r.kind === '支出'), assets = rows.filter(r => r.kind === '資産');
+      oldBook = { expenses, assets };
+      const yen = (n) => '¥' + n.toLocaleString('ja-JP');
+      const sum = (l) => l.reduce((s, r) => s + r.amount, 0);
+      const months = [...new Set(expenses.map(r => r.date.slice(0, 7)))].sort();
+      document.getElementById('ob-summary').textContent =
+        `支出 ${months.length}か月分 (${months[0] ?? '—'}〜${months[months.length - 1] ?? '—'}) ${expenses.length}件・合計 ${yen(sum(expenses))} / 資産 ${assets.length}件・合計 ${yen(sum(assets))}`;
+
+      // 名義: 並び順の1人目を夫、2人目を妻として仮に選んでおく
+      const whos = [...new Set(expenses.map(r => r.who).filter(Boolean))].sort((a, b) => (a === '夫' ? -1 : b === '夫' ? 1 : 0));
+      document.getElementById('ob-members').innerHTML = whos.map((w, i) => `
+        <label>${escapeHtml(w)}の支出 → <select class="form-select ob-member" data-who="${escapeHtml(w)}" style="width:auto;">
+          <option value="">名義なし</option>
+          ${members.map((m, k) => `<option value="${m.id}"${k === i ? ' selected' : ''}>${escapeHtml(m.name)}</option>`).join('')}
+        </select></label>`).join('');
+
+      // 口座: 名前の近いものを仮に選ぶ。無ければ選んでもらう
+      const hints = [[/財形/, /財形|不明な列|^6$/], [/ソフトバンク/, /ソフトバンク/], [/ドル保険/, /ドル保険/], [/預貯金/, /預貯金/], [/株/, /日本株|^株$/]];
+      const guess = (item) => {
+        const h = hints.find(([a]) => a.test(item));
+        return h ? accounts.find(a => h[1].test(a.name))?.id : null;
+      };
+      document.getElementById('ob-assets').innerHTML = assets.map((r, i) => {
+        const g = guess(r.item);
+        return `<tr><td>${r.date.slice(0, 7)}</td><td>${escapeHtml(r.item)}</td><td>${yen(r.amount)}</td>
+          <td><select class="form-select ob-account" data-i="${i}">
+            <option value=""${g ? '' : ' selected'}>口座を選んでください</option><option value="skip">入れない</option>
+            ${accounts.map(a => `<option value="${a.id}"${a.id === g ? ' selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+          </select></td></tr>`;
+      }).join('');
+      const dates = new Set(assets.map(r => r.date));
+      const dup = snaps.some(s => dates.has(s.snapshot_date));
+      document.getElementById('ob-warn').textContent = dup ? 'この月の資産はすでに記録があります。取り込むと、選んだ口座の名義なしの残高が置き換わります。' : '';
+      document.getElementById('ob-preview').style.display = 'block';
+      document.getElementById('ob-done').style.display = 'none';
+    }));
+
+    document.getElementById('ob-save').addEventListener('click', withErrorToast(async (e) => {
+      const btn = e.currentTarget;
+      const picks = [...document.querySelectorAll('.ob-account')].map(s => s.value);
+      if (picks.some(v => !v)) { toast('資産を入れる口座を選んでください', 'warn'); return; }
+      btn.disabled = true;
+      try {
+        const memberOf = Object.fromEntries([...document.querySelectorAll('.ob-member')].map(s => [s.dataset.who, s.value || null]));
+        // 同じ月・名義・項目、同じ月・口座はまとめる
+        const exp = new Map(), snap = new Map();
+        for (const r of oldBook.expenses) {
+          const payer = memberOf[r.who] ?? null, k = `${r.date}|${payer}|${r.item}`;
+          if (!exp.has(k)) exp.set(k, { date: r.date, payer_member_id: payer, category: r.item, amount: 0 });
+          exp.get(k).amount += r.amount;
+        }
+        oldBook.assets.forEach((r, i) => {
+          if (picks[i] === 'skip') return;
+          const k = `${picks[i]}|${r.date}`;
+          if (!snap.has(k)) snap.set(k, { account_id: picks[i], snapshot_date: r.date, balance: 0, source: 'csv', note: '昔の家計簿から (参考値)' });
+          snap.get(k).balance += r.amount;
+        });
+        const res = await importOldBookExpenses([...exp.values()]);
+        await bulkUpsertSnapshots([...snap.values()]);
+        const done = document.getElementById('ob-done');
+        done.textContent = `✅ 支出${res.inserted}件${res.skippedMonths ? ` (月次入力がある${res.skippedMonths}か月は飛ばしました)` : ''}、資産${snap.size}口座を取り込みました`;
+        done.style.display = 'block';
+        document.getElementById('ob-preview').style.display = 'none';
+      } finally { btn.disabled = false; }
     }));
 
     // ============ Drag & Drop / File input ============

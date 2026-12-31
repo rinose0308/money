@@ -227,13 +227,20 @@
         </div>
       </div>
       <div class="card" style="padding: 0.75rem;">
-        <p style="color: var(--text-muted); font-size: 0.8rem; margin: 0 0 0.5rem;">月が横に並びます(右端が最新。左にスクロールすると前の月)。</p>
+        <div class="month-yoy-tools">
+          <p style="color: var(--text-muted); font-size: 0.8rem; margin: 0;">月が横に並びます(右端が最新。左にスクロールすると前の月)。</p>
+          <div class="seg-toggle" id="expense-trend-range" role="group" aria-label="支出の表の範囲">
+            <button type="button" class="seg-btn active" data-months="24">直近2年</button>
+            <button type="button" class="seg-btn" data-months="0">全期間</button>
+          </div>
+        </div>
         <div class="table-wrap" id="expense-trend-wrap">
           <table class="table matrix-table">
             <thead id="expense-trend-thead"></thead>
             <tbody id="expense-trend-tbody"></tbody>
           </table>
         </div>
+        <p id="expense-trend-note" class="month-yoy-note" style="display:none;">「使った額」の月は昔の家計簿の記録です。ほかの月(支払予定)とは集計の基準が違うため、基準が違う月との比較は「—」にしています。</p>
         <div id="expense-trend-empty" class="empty-state" style="display:none; padding: 2rem 1rem;">
           <p style="margin:0;">まだ支出データがありません</p>
           <a href="/monthly.html" class="btn btn-primary btn-sm" style="margin-top: 0.5rem;">月次入力する</a>
@@ -267,10 +274,19 @@
     };
 
     // データ取得
-    const [accounts, trend] = await Promise.all([
+    const [accounts, trendAll] = await Promise.all([
       listAccounts({ includeInactive: true }),
-      getAssetTrend(),
+      getAssetTrend({ includeSpendOnly: true }),
     ]);
+    // 昔の家計簿の支出だけがある月 (資産の記録なし) は、支出の表と前年比較でだけ使う
+    const trend = trendAll.filter(t => !t.spendOnly);
+    // 月の支出。昔の家計簿の月は「実際に使った額」、それ以外は「支払予定」。基準が違う月どうしは比べない
+    const isOldBook = (t) => !!t && !(t.expense > 0) && t.spend > 0;
+    const expenseOf = (t) => !t ? null : t.expense > 0 ? t.expense : (t.spend > 0 ? t.spend : null);
+    const expenseDiff = (cur, prev) => {
+      const a = expenseOf(cur), b = expenseOf(prev);
+      return a == null || b == null || isOldBook(cur) !== isOldBook(prev) ? null : a - b;
+    };
 
     // 住宅ローン (ライフプランの入力)。未入力やDBの準備前でもホームは出せるように、失敗したら無しとして扱う
     let lifeLoans = [];
@@ -313,14 +329,10 @@
 
     // 'YYYY-MM' -> trendエントリ の索引 (前年同月の照合に使う。通常の月だけ)
     const trendByYM = new Map(monthEntries.map(t => [t.date.slice(0, 7), t]));
+    // 支出用の索引 (昔の家計簿だけの月も含む)
+    const allMonthEntries = trendAll.filter(t => !t.yearEnd);
+    const allByYM = new Map(allMonthEntries.map(t => [t.date.slice(0, 7), t]));
     const MONTH_LABELS = ['1月','2月','3月','4月','5月','6月','7月','8月','9月','10月','11月','12月'];
-
-    // 前年同月の値を返す (無ければ null)
-    function yearAgoValue(ym, key) {
-      const [y, m] = ym.split('-').map(Number);
-      const prev = trendByYM.get(`${y - 1}-${String(m).padStart(2, '0')}`);
-      return prev ? (prev[key] ?? null) : null;
-    }
 
     // ============ 目標額カードの初期化 (データ有無に関わらず) ============
     function renderTargetCards(currentTotal) {
@@ -391,19 +403,21 @@
     }
 
     // ============ 支出推移テーブル (月が横に並ぶ・右端が最新) ============
-    function renderExpenseTrend() {
+    function renderExpenseTrend(range = 24) {
       const thead = document.getElementById('expense-trend-thead');
       const tbody = document.getElementById('expense-trend-tbody');
       const wrap = document.getElementById('expense-trend-wrap');
       const empty = document.getElementById('expense-trend-empty');
-      // 支出が1件でもある月だけを対象に、直近24ヶ月まで (古い→新しい)。12月末の支払予定は月の支出ではないので除く
-      const withExpense = monthEntries.filter(t => t.expense > 0);
+      // 支出が1件でもある月だけを対象に (古い→新しい)。12月末の支払予定は月の支出ではないので除く
+      const withExpense = allMonthEntries.filter(t => expenseOf(t) != null);
       if (withExpense.length === 0) {
         wrap.style.display = 'none';
+        document.getElementById('expense-trend-range').style.display = 'none';
         empty.style.display = 'block';
         return;
       }
-      const months = withExpense.slice(-24);
+      const months = range > 0 ? withExpense.slice(-range) : withExpense;
+      document.getElementById('expense-trend-note').style.display = months.some(isOldBook) ? '' : 'none';
 
       // 増減のセル。支出は増えたら赤(down色)、減ったら緑(up色)
       const diffCell = (d) => {
@@ -416,17 +430,15 @@
         const ym = m.date.slice(0, 7);
         const [y, mo] = ym.split('-').map(Number);
         const prevYm = mo === 1 ? `${y - 1}-12` : `${y}-${String(mo - 1).padStart(2, '0')}`;
-        const p = trendByYM.get(prevYm);
-        return (p && p.expense > 0) ? m.expense - p.expense : null;
+        return expenseDiff(m, allByYM.get(prevYm));
       });
       const yoyDiffs = months.map(m => {
-        const ya = yearAgoValue(m.date.slice(0, 7), 'expense');
-        return (ya != null && ya > 0) ? m.expense - ya : null;
+        return expenseDiff(m, allByYM.get(`${+m.date.slice(0, 4) - 1}${m.date.slice(4, 7)}`));
       });
 
-      thead.innerHTML = `<tr><th class="row-head">月</th>${months.map(m => `<th>${m.date.slice(0, 4)}/${m.date.slice(5, 7)}</th>`).join('')}</tr>`;
+      thead.innerHTML = `<tr><th class="row-head">月</th>${months.map(m => `<th>${m.date.slice(0, 4)}/${m.date.slice(5, 7)}${isOldBook(m) ? '<span class="mark">使った額</span>' : ''}</th>`).join('')}</tr>`;
       tbody.innerHTML = [
-        `<tr class="emphasis"><th class="row-head">支出</th>${months.map(m => `<td>${formatYenShort(m.expense)}</td>`).join('')}</tr>`,
+        `<tr class="emphasis"><th class="row-head">支出</th>${months.map(m => `<td>${formatYenShort(expenseOf(m))}</td>`).join('')}</tr>`,
         `<tr><th class="row-head">前月比</th>${prevDiffs.map(diffCell).join('')}</tr>`,
         `<tr><th class="row-head">前年同月比</th>${yoyDiffs.map(diffCell).join('')}</tr>`,
       ].join('');
@@ -434,6 +446,12 @@
       wrap.scrollLeft = wrap.scrollWidth;
     }
     renderExpenseTrend();
+    document.getElementById('expense-trend-range').addEventListener('click', (e) => {
+      const b = e.target.closest('.seg-btn');
+      if (!b) return;
+      b.parentElement.querySelectorAll('.seg-btn').forEach(x => x.classList.toggle('active', x === b));
+      renderExpenseTrend(+b.dataset.months);
+    });
 
     // ============ 支出グラフ (今年 vs 前年同月・棒グラフ) ============
     function renderExpenseChart() {
@@ -679,10 +697,10 @@
         if (key === YE) {
           const ye = yearEndByYear.get(year);
           if (ye) return { t: ye, fallback: false };
-          const dec = trendByYM.get(`${year}-12`);
+          const dec = allByYM.get(`${year}-12`);
           return dec ? { t: dec, fallback: true } : null;
         }
-        const t = trendByYM.get(`${year}-${String(key).padStart(2, '0')}`);
+        const t = allByYM.get(`${year}-${String(key).padStart(2, '0')}`);
         return t ? { t, fallback: false } : null;
       }
 
@@ -706,7 +724,7 @@
         setActive();
 
         // この月の記録がある年
-        const allYears = [...new Set(trend.map(t => +t.date.slice(0, 4)))];
+        const allYears = [...new Set(trendAll.map(t => +t.date.slice(0, 4)))];
         const haveYears = allYears.filter(y => pointFor(y, key)).sort((a, b) => a - b);
         if (!haveYears.length) {
           wrap.style.display = 'none';
@@ -726,10 +744,10 @@
         const cols = [];
         for (let y = firstYear; y <= lastYear; y++) cols.push({ year: y, p: pointFor(y, key), prev: pointFor(y - 1, key) });
 
-        const val = (c, f) => c.p ? f(c.p.t) : null;
-        const prevVal = (c, f) => c.prev ? f(c.prev.t) : null;
+        // 資産の値。支出の記録しか無い年は「—」
+        const val = (c, f) => c.p && !c.p.t.spendOnly ? f(c.p.t) : null;
+        const prevVal = (c, f) => c.prev && !c.prev.t.spendOnly ? f(c.prev.t) : null;
         const net = (t) => t.net;
-        const exp = (t) => t.expense > 0 ? t.expense : null;   // 支出を入れていない月は「—」
         const yen = (v) => v == null ? '<td>—</td>' : `<td>${formatYenShort(v)}</td>`;
 
         // 見出し: 2025年 (12月末が無くて12月の値を使った年は小さく注記)
@@ -740,7 +758,7 @@
         const typeOrder = ['bank', 'jp_stock', 'foreign_stock', 'mutual_fund', 'insurance', 'pension', 'other']
           .filter(tp => cols.some(c => (c.p?.t.byType[tp] ?? 0) !== 0));
         const hasPnl = cols.some(c => c.p && c.p.t.investTotal > 0);
-        const hasExpense = cols.some(c => c.p && c.p.t.expense > 0);
+        const hasExpense = cols.some(c => expenseOf(c.p?.t) != null);   // 支出を入れていない月は「—」
 
         const row = (head, cells, cls = '') => `<tr${cls ? ` class="${cls}"` : ''}><th class="row-head">${head}</th>${cells}</tr>`;
         const rows = [
@@ -751,7 +769,7 @@
           }).join('')),
           row('伸び率', cols.map(c => pctTd(val(c, net), prevVal(c, net))).join('')),
           row('資産合計', cols.map(c => yen(val(c, t => t.total))).join(''), 'section-gap'),
-          ...typeOrder.map(tp => row(TYPE_LABELS[tp] ?? tp, cols.map(c => yen(c.p ? (c.p.t.byType[tp] ?? 0) : null)).join(''), 'sub-row')),
+          ...typeOrder.map(tp => row(TYPE_LABELS[tp] ?? tp, cols.map(c => yen(val(c, t => t.byType[tp] ?? 0))).join(''), 'sub-row')),
         ];
         if (hasPnl) {
           rows.push(row('うち含み益', cols.map(c => {
@@ -762,22 +780,21 @@
         }
         if (hasExpense) {
           rows.push(
-            row('支出 (支払予定)', cols.map(c => yen(val(c, exp))).join(''), 'section-gap'),
-            row('支出の前年比', cols.map(c => {
-              const a = val(c, exp), b = prevVal(c, exp);
-              return diffTd(a != null && b != null ? a - b : null, { expense: true });
-            }).join('')),
+            row('支出 (支払予定)', cols.map(c => yen(expenseOf(c.p?.t))).join(''), 'section-gap'),
+            row('支出の前年比', cols.map(c => diffTd(expenseDiff(c.p?.t, c.prev?.t), { expense: true })).join('')),
           );
         }
         tbody.innerHTML = rows.join('');
 
         // 上のまとめ: 表の左端 (データがある最初の年) → 右端 の純資産の増減
-        const withData = cols.filter(c => c.p);
+        const withData = cols.filter(c => c.p && !c.p.t.spendOnly);
         const last = withData[withData.length - 1];
         // 12月の値で代わりにした年は「2025年12月」と書く
         const colLabel = (c) => `${c.year}年${c.p?.fallback ? '12月' : monthName}`;
-        const lastLabel = colLabel(last);
-        if (withData.length >= 2) {
+        const lastLabel = last ? colLabel(last) : '';
+        if (!last) {
+          summary.innerHTML = '<span class="muted">この範囲には資産の記録がありません</span>';
+        } else if (withData.length >= 2) {
           const first = withData[0];
           const d = last.p.t.net - first.p.t.net;
           const span = last.year - first.year;
@@ -786,7 +803,7 @@
             <span class="muted">${colLabel(first)} → ${lastLabel}${span >= 2 ? ` (${span}年間)` : ''} の純資産</span>
             <span class="card-sub ${d >= 0 ? 'up' : 'down'}" style="font-weight:700;">${signed(d)}${pct != null ? ` (${formatPercent(pct)})` : ''}</span>
             ${span >= 2 ? `<span class="muted">1年あたり ${signed(Math.round(d / span))}</span>` : ''}`;
-        } else if (last.prev) {
+        } else if (last.prev && !last.prev.t.spendOnly) {
           const d = last.p.t.net - last.prev.t.net;
           summary.innerHTML = `<span class="muted">${lastLabel} の純資産 (前年比)</span>
             <span class="card-sub ${d >= 0 ? 'up' : 'down'}" style="font-weight:700;">${signed(d)}</span>`;
@@ -799,6 +816,8 @@
           ? '※ 純資産は資産から支払予定を引いた額です (住宅ローンは過去の残高の記録が無いため引いていません)。'
           : '※ 純資産は資産から支払予定を引いた額です。');
         if (cols.some(c => c.p?.fallback)) notes.push('12月末の記録が無い年は、12月の値で比べています。');
+        const oldYears = cols.filter(c => isOldBook(c.p?.t)).map(c => `${c.year}年`);
+        if (oldYears.length) notes.push(`${oldYears.join('・')}の支出は昔の家計簿の「使った額」で、支払予定とは基準が違います。基準が違う年との比較は「—」にしています。`);
         note.textContent = notes.join(' ');
 
         // 最新の年 (右端) が見えるように
@@ -837,9 +856,9 @@
         const plotW = Math.max(120, chartBox.clientWidth - 70);
         const step = Math.max(1, Math.ceil(56 / (plotW / cols.length)));
         const showAt = (i) => (cols.length - 1 - i) % step === 0;
-        const netDiff = (c) => (c.p && c.prev) ? c.p.t.net - c.prev.t.net : null;
-        const expOf = (c) => (c.p && c.p.t.expense > 0) ? c.p.t.expense : null;
-        const expDiff = (c) => (expOf(c) != null && c.prev && c.prev.t.expense > 0) ? expOf(c) - c.prev.t.expense : null;
+        const netDiff = (c) => (c.p && c.prev && !c.p.t.spendOnly && !c.prev.t.spendOnly) ? c.p.t.net - c.prev.t.net : null;
+        const expOf = (c) => expenseOf(c.p?.t);
+        const expDiff = (c) => expenseDiff(c.p?.t, c.prev?.t);
         const signedShort = (d) => `${d >= 0 ? '+' : ''}${formatYenShort(d)}`;
         const pctOf = (d, base) => (d != null && base) ? ` (${formatPercent(d / Math.abs(base) * 100)})` : '';
         const valueLabel = (fmt) => ({
@@ -883,7 +902,9 @@
           config = {
             type: 'bar',
             data: { labels, datasets: [{
-              label: '支出', data, backgroundColor: '#ef4444',
+              label: '支出', data,
+              // 昔の家計簿の年は薄い色で区別する
+              backgroundColor: cols.map(c => isOldBook(c.p?.t) ? '#fca5a5' : '#ef4444'),
               borderRadius: 4, borderSkipped: 'start', maxBarThickness: 48,
               datalabels: valueLabel((x) => formatYenShort(x)),
             }] },
@@ -892,10 +913,10 @@
                 legend: { display: false },
                 tooltip: { callbacks: {
                   title: (items) => `${cols[items[0].dataIndex].year}年${monthName}`,
-                  label: (c) => c.parsed.y == null ? '支出の記録なし' : `支出 ${formatYen(c.parsed.y)}`,
+                  label: (c) => c.parsed.y == null ? '支出の記録なし' : `${isOldBook(cols[c.dataIndex].p?.t) ? '使った額' : '支出'} ${formatYen(c.parsed.y)}`,
                   afterLabel: (c) => {
                     const d = expDiff(cols[c.dataIndex]);
-                    return d == null ? '' : `前年比 ${signedShort(d)}${pctOf(d, cols[c.dataIndex].prev?.t.expense)}`;
+                    return d == null ? '' : `前年比 ${signedShort(d)}${pctOf(d, expenseOf(cols[c.dataIndex].prev?.t))}`;
                   },
                 } },
               },
@@ -906,7 +927,7 @@
           // 純資産と内訳: 資産の種類を積み上げ、支払予定は下向き。上に純資産の額
           const datasets = typeOrder.map(tp => ({
             label: TYPE_LABELS[tp] ?? tp,
-            data: cols.map(c => c.p ? (c.p.t.byType[tp] ?? 0) : null),
+            data: cols.map(c => c.p && !c.p.t.spendOnly ? (c.p.t.byType[tp] ?? 0) : null),
             backgroundColor: TYPE_COLORS[tp] ?? '#94a3b8',
             maxBarThickness: 48,
             datalabels: { display: false },
@@ -921,10 +942,10 @@
           // 純資産の額を棒の上に出すための見えない線 (位置は資産合計の高さ)
           datasets.push({
             type: 'line', label: '純資産', stack: 'net-label',
-            data: cols.map(c => c.p ? c.p.t.total : null),
+            data: cols.map(c => c.p && !c.p.t.spendOnly ? c.p.t.total : null),
             borderColor: 'transparent', backgroundColor: 'transparent', pointRadius: 0, pointHoverRadius: 0,
             datalabels: {
-              display: (ctx) => cols[ctx.dataIndex].p != null && showAt(ctx.dataIndex),
+              display: (ctx) => ctx.dataset.data[ctx.dataIndex] != null && showAt(ctx.dataIndex),
               anchor: 'end', align: 'top', offset: 4, color: '#111', font: { size: 10, weight: '600' },
               formatter: (_, ctx) => formatYenShort(cols[ctx.dataIndex].p.t.net),
             },
@@ -944,7 +965,7 @@
                       : `${c.dataset.label}: ${formatYen(c.parsed.y)}`,
                     footer: (items) => {
                       const col = cols[items[0]?.dataIndex];
-                      if (!col?.p) return '';
+                      if (!col?.p || col.p.t.spendOnly) return '';
                       const lines = [`純資産: ${formatYen(col.p.t.net)}`];
                       const d = netDiff(col);
                       if (d != null) lines.push(`前年比: ${signedShort(d)}${pctOf(d, col.prev.t.net)}`);
