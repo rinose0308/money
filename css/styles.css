@@ -813,3 +813,5 @@ input[type="number"] {
 .seg-btn.active { background: var(--primary); color: #fff; font-weight: 600; }
 .ye-banner { background: #fff7ed; border-color: #fdba74; margin-bottom: 1rem; font-size: 0.9rem; }
 .ye-note { color: var(--text-muted); font-size: 0.85rem; margin: 0 0 0.75rem; }
+/* 月次入力: 数字をすべてクリア */
+.form-tools { display: flex; justify-content: flex-end; margin: 0 0 0.5rem; }

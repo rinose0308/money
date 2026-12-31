@@ -49,6 +49,11 @@
         <div id="ye-banner" class="card ye-banner" style="display:none;"></div>
         <p id="ye-note" class="ye-note" style="display:none;"></p>
 
+        <!-- 数字のオールクリア (画面の入力欄だけ。保存するまで記録は変わらない) -->
+        <div class="form-tools">
+          <button type="button" class="btn btn-ghost btn-sm" id="clear-all-btn" title="この画面の数字をすべて消します(保存するまで記録は変わりません)">🧹 数字をすべてクリア</button>
+        </div>
+
         <!-- 資産残高 -->
         <div class="card" style="margin-bottom: 1rem;">
           <h3 id="assets-title" style="margin: 0 0 0.5rem; font-size: 1.05rem;">資産残高 (月末)</h3>
@@ -720,6 +725,22 @@
       const defaultCat = expcatCache[0]?.name ?? '';
       addExpenseRow({ category: defaultCat, payer_member_id: null, amount: '' });
       markDirty();
+    });
+
+    // =========== 数字をすべてクリア ===========
+    // 画面の入力欄の数字だけを消す (名義・カテゴリの選択や行はそのまま)。記録が消えるのは保存したときだけ
+    document.getElementById('clear-all-btn').addEventListener('click', () => {
+      // 見えている欄だけ (12月末では隠れている収入欄は対象外)
+      const filled = [...formArea.querySelectorAll('input[type="number"]')]
+        .filter(i => i.offsetParent !== null && i.value.trim() !== '');
+      if (!filled.length) { toast('消す数字がありません', 'info'); return; }
+      const label = isYearEndView() ? '12月末' : `${Number(monthInput.value.slice(5))}月`;
+      if (!confirm(`${label}の入力欄の数字をすべて消します。\n\n保存するまで記録は変わりません。このまま保存すると、${label}の記録も消えます。\nよろしいですか?`)) return;
+      filled.forEach(i => { i.value = ''; });
+      formArea.querySelectorAll('.pnl-input').forEach(updatePnlSignStyle);
+      formArea.querySelectorAll('.asset-row[data-foreign="1"]').forEach(tr => recalcFx(tr.dataset.accountId));
+      markDirty();
+      toast(`${filled.length}か所の数字を消しました(まだ保存していません。元に戻すときは保存せずに別の月へ移動してください)`, 'info');
     });
 
     // =========== 保存 ===========
