@@ -824,3 +824,7 @@ input[type="number"] {
 .month-yoy-note { color: var(--text-muted); font-size: 0.75rem; margin: 0.5rem 0 0; }
 .matrix-table tr.sub-row .row-head { padding-left: 1.4rem; font-weight: 400; font-size: 0.76rem; }
 .matrix-table tr.sub-row td { color: var(--text-muted); font-size: 0.8rem; }
+.month-yoy-chart-box { margin-top: 1rem; }
+.month-yoy-chart-box .seg-toggle { margin-bottom: 0.5rem; }
+.seg-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+@media (max-width: 380px) { #month-yoy-card .seg-btn { padding: 0.35rem 0.5rem; font-size: 0.8rem; } }

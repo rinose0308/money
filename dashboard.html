@@ -154,6 +154,17 @@
             <tbody id="month-yoy-tbody"></tbody>
           </table>
         </div>
+        <!-- 表と同じ年・同じ月をグラフで -->
+        <div id="month-yoy-chart-box" class="month-yoy-chart-box">
+          <div class="seg-toggle" id="month-yoy-view" role="group" aria-label="グラフの種類">
+            <button type="button" class="seg-btn" data-view="assets">資産</button>
+            <button type="button" class="seg-btn" data-view="diff">前年比</button>
+            <button type="button" class="seg-btn" data-view="expense">支出</button>
+          </div>
+          <div class="chart-container" style="height: 280px;">
+            <canvas id="month-yoy-chart"></canvas>
+          </div>
+        </div>
         <p id="month-yoy-note" class="month-yoy-note"></p>
         <div id="month-yoy-empty" class="empty-state" style="display:none; padding: 2rem 1rem;">
           <p style="margin:0;" id="month-yoy-empty-text">この月のデータがまだありません</p>
@@ -640,8 +651,11 @@
       const note = document.getElementById('month-yoy-note');
       const empty = document.getElementById('month-yoy-empty');
       const emptyText = document.getElementById('month-yoy-empty-text');
+      const chartBox = document.getElementById('month-yoy-chart-box');
+      const viewBox = document.getElementById('month-yoy-view');
       const YE = 'ye';  // 12月末 (年末締め) を選んだとき
       const RANGE_KEY = 'dash_month_yoy_range';
+      const VIEW_KEY = 'dash_month_yoy_view';
 
       // 月の選択肢。12月末は記録が1件でもあるときだけ
       const opts = MONTH_LABELS.map((l, i) => `<option value="${i + 1}">${l}</option>`);
@@ -696,6 +710,7 @@
         const haveYears = allYears.filter(y => pointFor(y, key)).sort((a, b) => a - b);
         if (!haveYears.length) {
           wrap.style.display = 'none';
+          chartBox.style.display = 'none';
           summary.innerHTML = '';
           note.textContent = '';
           empty.style.display = 'block';
@@ -704,6 +719,7 @@
         }
         empty.style.display = 'none';
         wrap.style.display = '';
+        chartBox.style.display = '';
 
         const lastYear = haveYears[haveYears.length - 1];
         const firstYear = years > 0 ? Math.max(haveYears[0], lastYear - years) : haveYears[0];
@@ -787,7 +803,180 @@
 
         // 最新の年 (右端) が見えるように
         wrap.scrollLeft = wrap.scrollWidth;
+
+        lastState = { cols, monthName, typeOrder, hasExpense };
+        drawChart();
       }
+
+      // ===== グラフ (表の下)。「資産 / 前年比 / 支出」を切り替える =====
+      let view = 'assets';
+      try { const v = localStorage.getItem(VIEW_KEY); if (['assets', 'diff', 'expense'].includes(v)) view = v; } catch {}
+      let lastState = null;
+      let yoyChart = null;
+      const cssVar = (name, fallback) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+      const UP = cssVar('--success', '#16a34a'), DOWN = cssVar('--danger', '#dc2626');
+
+      function drawChart() {
+        if (!lastState) return;
+        const { cols, monthName, typeOrder, hasExpense } = lastState;
+        // 支出が1件も無い範囲では「支出」は押せない
+        const expBtn = viewBox.querySelector('[data-view="expense"]');
+        expBtn.disabled = !hasExpense;
+        expBtn.title = hasExpense ? '' : 'この範囲には支出の記録がありません';
+        const v = (view === 'expense' && !hasExpense) ? 'assets' : view;
+        viewBox.querySelectorAll('.seg-btn').forEach(b => {
+          const on = b.dataset.view === v;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+
+        // 横軸: 2025年 (12月の値で代わりにした年は2行目に小さく)
+        const labels = cols.map(c => c.p?.fallback ? [`${c.year}年`, '(12月)'] : `${c.year}年`);
+        // 数字のラベルは棒1本の幅より長いと重なるので間引く (右端の最新は必ず出す)。
+        // 1本あたりの幅 = グラフの幅 (目盛りの分を除く) ÷ 本数。ラベルは「+¥239.5万」でおよそ56px
+        const plotW = Math.max(120, chartBox.clientWidth - 70);
+        const step = Math.max(1, Math.ceil(56 / (plotW / cols.length)));
+        const showAt = (i) => (cols.length - 1 - i) % step === 0;
+        const netDiff = (c) => (c.p && c.prev) ? c.p.t.net - c.prev.t.net : null;
+        const expOf = (c) => (c.p && c.p.t.expense > 0) ? c.p.t.expense : null;
+        const expDiff = (c) => (expOf(c) != null && c.prev && c.prev.t.expense > 0) ? expOf(c) - c.prev.t.expense : null;
+        const signedShort = (d) => `${d >= 0 ? '+' : ''}${formatYenShort(d)}`;
+        const pctOf = (d, base) => (d != null && base) ? ` (${formatPercent(d / Math.abs(base) * 100)})` : '';
+        const valueLabel = (fmt) => ({
+          display: (ctx) => ctx.dataset.data[ctx.dataIndex] != null && showAt(ctx.dataIndex),
+          // マイナスの棒は下端の外に出す (このプラグインは棒の上端を end、下端を start と数える)
+          anchor: (ctx) => (ctx.dataset.data[ctx.dataIndex] ?? 0) < 0 ? 'start' : 'end',
+          align: (ctx) => (ctx.dataset.data[ctx.dataIndex] ?? 0) < 0 ? 'bottom' : 'top', offset: 2,
+          color: '#334155', font: { size: 10, weight: '600' }, formatter: fmt,
+        });
+        const yTicks = { callback: (x) => formatYenShort(x) };
+
+        let config;
+        if (v === 'diff') {
+          // 純資産の前年比 (増えた年は緑・減った年は赤)
+          const data = cols.map(netDiff);
+          config = {
+            type: 'bar',
+            data: { labels, datasets: [{
+              label: '純資産の前年比', data,
+              backgroundColor: data.map(d => (d ?? 0) >= 0 ? UP : DOWN),
+              borderRadius: 4, borderSkipped: 'start', maxBarThickness: 48,
+              datalabels: valueLabel((d) => signedShort(d)),
+            }] },
+            options: {
+              plugins: {
+                legend: { display: false },
+                tooltip: { callbacks: {
+                  title: (items) => `${cols[items[0].dataIndex].year}年${monthName}`,
+                  label: (c) => {
+                    const col = cols[c.dataIndex];
+                    return c.parsed.y == null ? '前年の記録なし' : `前年比 ${signedShort(c.parsed.y)}${pctOf(c.parsed.y, col.prev?.t.net)}`;
+                  },
+                } },
+              },
+              scales: { y: { grace: '12%', ticks: yTicks, grid: { color: (ctx) => ctx.tick?.value === 0 ? '#94a3b8' : 'rgba(0,0,0,0.06)' } } },
+            },
+          };
+        } else if (v === 'expense') {
+          // 支出 (支払予定) の金額
+          const data = cols.map(expOf);
+          config = {
+            type: 'bar',
+            data: { labels, datasets: [{
+              label: '支出', data, backgroundColor: '#ef4444',
+              borderRadius: 4, borderSkipped: 'start', maxBarThickness: 48,
+              datalabels: valueLabel((x) => formatYenShort(x)),
+            }] },
+            options: {
+              plugins: {
+                legend: { display: false },
+                tooltip: { callbacks: {
+                  title: (items) => `${cols[items[0].dataIndex].year}年${monthName}`,
+                  label: (c) => c.parsed.y == null ? '支出の記録なし' : `支出 ${formatYen(c.parsed.y)}`,
+                  afterLabel: (c) => {
+                    const d = expDiff(cols[c.dataIndex]);
+                    return d == null ? '' : `前年比 ${signedShort(d)}${pctOf(d, cols[c.dataIndex].prev?.t.expense)}`;
+                  },
+                } },
+              },
+              scales: { y: { beginAtZero: true, grace: '12%', ticks: yTicks } },
+            },
+          };
+        } else {
+          // 純資産と内訳: 資産の種類を積み上げ、支払予定は下向き。上に純資産の額
+          const datasets = typeOrder.map(tp => ({
+            label: TYPE_LABELS[tp] ?? tp,
+            data: cols.map(c => c.p ? (c.p.t.byType[tp] ?? 0) : null),
+            backgroundColor: TYPE_COLORS[tp] ?? '#94a3b8',
+            maxBarThickness: 48,
+            datalabels: { display: false },
+          }));
+          if (cols.some(c => c.p && c.p.t.expense > 0)) {
+            datasets.push({
+              label: '支払予定', data: cols.map(c => c.p ? -(c.p.t.expense ?? 0) : null),
+              backgroundColor: 'rgba(220, 38, 38, 0.55)', maxBarThickness: 48,
+              datalabels: { display: false },
+            });
+          }
+          // 純資産の額を棒の上に出すための見えない線 (位置は資産合計の高さ)
+          datasets.push({
+            type: 'line', label: '純資産', stack: 'net-label',
+            data: cols.map(c => c.p ? c.p.t.total : null),
+            borderColor: 'transparent', backgroundColor: 'transparent', pointRadius: 0, pointHoverRadius: 0,
+            datalabels: {
+              display: (ctx) => cols[ctx.dataIndex].p != null && showAt(ctx.dataIndex),
+              anchor: 'end', align: 'top', offset: 4, color: '#111', font: { size: 10, weight: '600' },
+              formatter: (_, ctx) => formatYenShort(cols[ctx.dataIndex].p.t.net),
+            },
+          });
+          config = {
+            type: 'bar',
+            data: { labels, datasets },
+            options: {
+              plugins: {
+                legend: { position: 'bottom', labels: { boxWidth: 12, padding: 10, filter: (item) => item.text !== '純資産' } },
+                tooltip: {
+                  filter: (c) => c.dataset.label !== '純資産',
+                  callbacks: {
+                    title: (items) => `${cols[items[0].dataIndex].year}年${monthName}`,
+                    label: (c) => c.dataset.label === '支払予定'
+                      ? `支払予定: -${formatYen(Math.abs(c.parsed.y ?? 0))}`
+                      : `${c.dataset.label}: ${formatYen(c.parsed.y)}`,
+                    footer: (items) => {
+                      const col = cols[items[0]?.dataIndex];
+                      if (!col?.p) return '';
+                      const lines = [`純資産: ${formatYen(col.p.t.net)}`];
+                      const d = netDiff(col);
+                      if (d != null) lines.push(`前年比: ${signedShort(d)}${pctOf(d, col.prev.t.net)}`);
+                      return lines;
+                    },
+                  },
+                },
+              },
+              scales: { x: { stacked: true }, y: { stacked: true, ticks: yTicks } },
+            },
+          };
+        }
+        config.options = {
+          responsive: true, maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          ...config.options,
+          // 右端の棒の上の数字が切れないように右を少し空ける
+          layout: { padding: { top: 22, right: 18 } },
+        };
+        // 年の目盛りは斜めにせず、入りきらなければ間引く
+        config.options.scales.x = { ...(config.options.scales.x ?? {}), ticks: { maxRotation: 0, autoSkipPadding: 8 } };
+        if (yoyChart) yoyChart.destroy();
+        yoyChart = new Chart(document.getElementById('month-yoy-chart').getContext('2d'), config);
+      }
+
+      viewBox.addEventListener('click', (e) => {
+        const b = e.target.closest('.seg-btn');
+        if (!b || b.disabled) return;
+        view = b.dataset.view;
+        try { localStorage.setItem(VIEW_KEY, view); } catch {}
+        drawChart();
+      });
 
       sel.addEventListener('change', render);
       rangeBox.addEventListener('click', (e) => {
